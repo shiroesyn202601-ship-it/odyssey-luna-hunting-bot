@@ -3,6 +3,9 @@
 A monster is recognised by the picture of its name line above the target HP bar ("Lv. 10 Bambooboo"):
 the game draws it on a canvas and text reading of that font is unreliable, the picture is not. The name,
 level and map are text labels for the player (read by Windows OCR when available, editable in the app).
+
+The same file keeps how often each monster was killed. A monster that is killed regularly but got stuck once
+(blocked by a wall for a moment) is not avoided, and one on the list that gets killed anyway is taken off it.
 """
 import base64
 import logging
@@ -19,6 +22,8 @@ from . import config
 log = logging.getLogger("lunabot")
 
 MAX_ENTRIES = 100
+MAX_KILLED = 60
+KILLED_OK = 2                # killed this often -> never put on the list because it got stuck once
 SAME_NAME_DIFF = 10          # mean grey difference of two name pictures that still counts as the same name
 
 
@@ -59,7 +64,8 @@ class AvoidList:
     def __init__(self, file=None):
         self.file = file
         self.lock = threading.Lock()
-        self.entries = []            # dicts: id, name, level, map, added, source, img (colour BGR picture)
+        self.entries = []            # dicts: id, name, level, map, added, source, checked, img (colour BGR)
+        self.killed = []             # dicts: name, level, kills, img: monsters killed (by name picture)
         self.version = 0             # bumped on every change (the app redraws its list)
         self._loaded = False
 
@@ -70,6 +76,7 @@ class AvoidList:
         with self.lock:
             self._loaded = True
             self.entries = []
+            self.killed = []
             p = self._path()
             if not p.exists():
                 return self
@@ -85,7 +92,15 @@ class AvoidList:
                 self.entries.append({"id": str(d.get("id") or uuid.uuid4().hex[:8]), "name": str(d.get("name") or ""),
                                      "level": str(d.get("level") or ""), "map": str(d.get("map") or ""),
                                      "added": str(d.get("added") or ""), "source": str(d.get("source") or "auto"),
+                                     # saved before kills were counted: an auto entry may be a normal monster
+                                     # that got stuck once -> try it once more before trusting it
+                                     "checked": bool(d.get("checked", d.get("source") == "manual")),
                                      "img": img, "grey": grey(img)})
+            for d in data.get("killed") or []:
+                img = _decode(d.get("img", ""))
+                if img is not None:
+                    self.killed.append({"name": str(d.get("name") or ""), "level": str(d.get("level") or ""),
+                                        "kills": int(d.get("kills") or 0), "img": img, "grey": grey(img)})
             self.version += 1
         return self
 
@@ -94,8 +109,10 @@ class AvoidList:
             self.load()
 
     def _save(self):
-        data = {"monsters": [{k: e[k] for k in ("id", "name", "level", "map", "added", "source")} |
-                             {"img": _encode(e["img"])} for e in self.entries]}
+        data = {"monsters": [{k: e[k] for k in ("id", "name", "level", "map", "added", "source", "checked")} |
+                             {"img": _encode(e["img"])} for e in self.entries],
+                "killed": [{k: e[k] for k in ("name", "level", "kills")} | {"img": _encode(e["img"])}
+                           for e in self.killed]}
         p = self._path()
         tmp = p.with_suffix(".tmp")
         tmp.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
@@ -135,14 +152,65 @@ class AvoidList:
                             e[k] = v
                     if source == "manual":
                         e["source"] = "manual"
+                    e["checked"] = True             # stuck again (or added by hand): sure now
                     self._save()
                     return e, False
             e = {"id": uuid.uuid4().hex[:8], "name": name, "level": level, "map": map_name,
-                 "added": time.strftime("%d/%m %H:%M"), "source": source, "img": img.copy(), "grey": g}
+                 "added": time.strftime("%d/%m %H:%M"), "source": source, "checked": True,
+                 "img": img.copy(), "grey": g}
             self.entries.append(e)
             self.entries = self.entries[-MAX_ENTRIES:]
             self._save()
             return e, True
+
+    # ----- kills -----
+    def _killed_entry(self, g):
+        for k in self.killed:
+            if same_name(g, k["grey"]):
+                return k
+        return None
+
+    def kills(self, img):
+        """How often the monster with this name picture was killed (this profile)."""
+        self._ensure()
+        if img is None:
+            return 0
+        with self.lock:
+            k = self._killed_entry(grey(img))
+            return k["kills"] if k else 0
+
+    def record_kill(self, img, name="", level=""):
+        """Count a kill. Returns (kills of this monster, avoid entry taken off the list or None): a monster on
+        the list (put there automatically) that gets killed was no problem monster."""
+        self._ensure()
+        if img is None or img.size == 0:
+            return 0, None
+        g = grey(img)
+        with self.lock:
+            k = self._killed_entry(g)
+            if k is None:
+                k = {"name": name, "level": level, "kills": 0, "img": img.copy(), "grey": g}
+                self.killed.append(k)
+                self.killed = self.killed[-MAX_KILLED:]
+            else:
+                # most recent last (oldest drops out first). By identity: list.remove() compares the dicts,
+                # and comparing their pictures (numpy) raises "truth value of an array is ambiguous"
+                self.killed = [x for x in self.killed if x is not k] + [k]
+            k["kills"] += 1
+            for f, v in (("name", name), ("level", level)):
+                if v and not k[f]:
+                    k[f] = v
+            removed = None
+            for e in self.entries:
+                if e["source"] != "manual" and same_name(g, e["grey"]):
+                    removed = e
+                    break
+            if removed:
+                self.entries = [x for x in self.entries if x is not removed]
+            # write now and then (every kill would rewrite the file every few seconds)
+            if removed or k["kills"] <= KILLED_OK + 1 or k["kills"] % 10 == 0:
+                self._save()
+            return k["kills"], removed
 
     def update(self, eid, **fields):
         self._ensure()
@@ -171,6 +239,12 @@ class AvoidList:
         with self.lock:
             self.entries = []
             self._save()
+
+    def flush(self):
+        """Write the kill counts (called when hunting stops)."""
+        if self._loaded:
+            with self.lock:
+                self._save()
 
 
 store = AvoidList()          # this profile's list, shared by the bot (worker thread) and the app

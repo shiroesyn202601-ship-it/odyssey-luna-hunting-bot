@@ -5,7 +5,7 @@ import threading
 import time
 import traceback
 
-from . import config
+from . import avoid, config
 from .bot import PREVIEW_INTERVAL, HuntingBot
 from .io_backends import BrowserIO, WindowIO
 
@@ -112,6 +112,10 @@ class BotWorker(threading.Thread):
         else:
             self.stop_at = None
             self.status = "Pause" if self.bot else "Game belum dibuka"
+            try:
+                avoid.store.flush()
+            except Exception as e:
+                log.debug("Simpan hitungan kill gagal: %s", e)
 
     def _close_io(self):
         if self.io:
@@ -181,6 +185,7 @@ class BotWorker(threading.Thread):
             return
         self.bot = HuntingBot(self.cfg, self.io)
         self.bot.live_preview = self.show_preview
+        self.bot.captcha.slot, self.bot.captcha.account = self.slot, self.account   # for the captcha record
         self.status = "Pause"
         log.info("Game dibuka (%s). Login & masuk ke map, lalu klik Kalibrasi (sekali saja).", mode)
         self._cmd_login()
@@ -325,6 +330,18 @@ class BotWorker(threading.Thread):
     def _cmd_window(self, state):
         if self.io:
             self.io.set_window(state)
+
+    def _cmd_front(self):
+        """Captcha: show the game's own Chrome window (game not inside the app) in front."""
+        if not self.io:
+            return
+        try:
+            self.io.set_window("normal")
+            page = getattr(self.io, "page", None)
+            if page is not None:
+                page.bring_to_front()
+        except Exception as e:
+            log.debug("Jendela game tidak bisa dibawa ke depan: %s", e)
 
     def _cmd_close(self):
         self._close_io()

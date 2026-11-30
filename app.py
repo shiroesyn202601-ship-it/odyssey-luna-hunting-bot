@@ -742,6 +742,8 @@ class App(ctk.CTk):
         cc = {**captcha.DEFAULTS, **(self.cfg.get("captcha") or {})}
         self.captcha_on = ctk.BooleanVar(value=cc.get("enabled", True))
         self._switch(pg, "Jawab captcha otomatis", self.captcha_on)
+        self.captcha_notify = ctk.BooleanVar(value=cc.get("notify", True))
+        self._switch(pg, "Notifikasi Windows & buka jendela ini saat captcha muncul", self.captcha_notify)
         self._row(pg, "Maks. coba per captcha (kali)", "captcha_max_tries", cc.get("max_tries", 3))
         self._note(pg, "Kalau jendela \"Verify Captcha\" muncul, bot membaca angkanya dengan OCR bawaan Windows "
                        "(tanpa internet), mengetik jawabannya, lalu klik OK. Gagal terus: isi manual.")
@@ -783,7 +785,8 @@ class App(ctk.CTk):
             self._avoid_imgs.append(ci)
             ctk.CTkLabel(row, text="", image=ci).grid(row=0, column=0, rowspan=2, padx=(6, 8), pady=4, sticky="w")
             info = "  ·  ".join((e["map"] or "map belum terbaca", e["added"],
-                                 "manual" if e["source"] == "manual" else "otomatis (macet)"))
+                                 "manual" if e["source"] == "manual" else
+                                 "otomatis (macet)" if e.get("checked", True) else "otomatis, belum pasti (dicoba lagi)"))
             ctk.CTkLabel(row, text=info, font=F(11), text_color=MUTED, anchor="w").grid(
                 row=0, column=1, rowspan=2, sticky="w")
             ctk.CTkButton(row, text="✕", width=30, height=26, fg_color="transparent", hover_color="#5a2a3a",
@@ -950,6 +953,7 @@ class App(ctk.CTk):
         rc["walk_steps"] = int(min(6, max(1, _num(self.gen["rest_walk_steps"].get(), 2))))
         cc = cfg.setdefault("captcha", {})
         cc["enabled"] = self.captcha_on.get()
+        cc["notify"] = self.captcha_notify.get()
         for old in ("api_key", "model", "method"):     # left from the Gemini version
             cc.pop(old, None)
         cc["max_tries"] = int(min(10, max(1, _num(self.gen["captcha_max_tries"].get(), 3))))
@@ -1047,6 +1051,34 @@ class App(ctk.CTk):
             self.after_cancel(self._toast_job)
         self._toast_job = self.after(ms, lambda: self.toast.fade_out(self.after))
 
+    def _watch_captcha(self, w, bot):
+        """Captcha window just appeared: Windows notification + this window (and the game) to the front, so the
+        player sees it while doing something else."""
+        is_open = bool(bot and getattr(bot, "captcha", None) and bot.captcha.open)
+        was, self._captcha_was = getattr(self, "_captcha_was", False), is_open
+        if not is_open or was:
+            return
+        if not (self.cfg.get("captcha") or {}).get("notify", True):
+            return
+        from lunabot import notify
+        acc = (w.account or {}).get("username") or "tanpa akun"
+        notify.toast("Captcha muncul!", f"Jendela #{w.slot} · {acc} — bot sedang menjawab; cek kalau gagal.")
+        if self.combined:
+            if self.game_hidden:
+                self.toggle_game()                  # show the game picture (it was covered)
+        elif self._hidden:
+            self._hidden = False
+        if not self.combined:
+            w.send("front")
+        if self.state() in ("iconic", "withdrawn"):
+            self.deiconify()
+        self.update_idletasks()
+        try:
+            import ctypes
+            notify.bring_to_front(ctypes.windll.user32.GetParent(self.winfo_id()) or self.winfo_id())
+        except Exception:
+            self.lift()
+
     def toggle_window(self):
         if self.combined:
             self.toggle_game()
@@ -1132,6 +1164,7 @@ class App(ctk.CTk):
                 self.game_ph.place(relx=0.5, rely=0.5, anchor="center")
             self._update_badge(w, shown)
             self._update_feed(w, shown)
+        self._watch_captcha(w, bot)
         if self._check_idle(w, bot, stats):
             return                          # the app was closed
 

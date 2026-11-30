@@ -43,6 +43,7 @@ rest:                       # MP & potion MP habis -> cari tempat aman dekat spo
   until: 0.95               # berdiri lagi kalau MP sudah segini
   walk_steps: 2             # jauh jalan dari spot (x jarak jalan-jalan)
   max_minutes: 5.0
-captcha:                    # jendela "Verify Captcha": kode dibaca OCR Windows, diketik, lalu OK
+captcha:                    # jendela "Verify Captcha": kode dibaca (contoh angka + OCR Windows), diketik, lalu OK
   enabled: true
+  notify: true              # notifikasi Windows + jendela bot dibawa ke depan saat captcha muncul
   max_tries: 3

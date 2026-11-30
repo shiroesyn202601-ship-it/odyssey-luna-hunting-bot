@@ -42,6 +42,10 @@ DEATH_DEFAULTS = {
 
 
 MIN_CLICK = 160        # px: a shorter walking click can land on the character itself (zoomed out) -> no step
+HIT_WINDOW = 3.0        # s: HP compared with the highest HP of this long ago ...
+HIT_DROP = 0.008        # ... lower by this much (about 1 px of the HP bar) = the character got hit
+SAFE_AFTER_HIT = 6.0    # s without a hit before walking back to the spot
+LOST_TARGET_HP = 0.5   # target gone while the monster still had this much HP -> lost, not killed
 POTION_CONFIRM = 3.5   # after a potion, wait (max) this long for the bar to go up before another one
 
 
@@ -440,7 +444,7 @@ class HuntingBot:
     def _same_name(self, a, b):
         return avoid.same_name(a, b)
 
-    def _read_target_text(self, frame):
+    def _read_target_text(self, frame, with_map=True):
         """(level, name, map) as text for the avoid list; "" where it can't be read."""
         try:
             reg = self.regions.get("target_bar")
@@ -455,6 +459,8 @@ class HuntingBot:
                 # the monster-name font reads differently per crop: keep the most frequent (then longest) reading
                 lv = max(set(lvs), key=lvs.count) if lvs else ""
                 name = max(set(names), key=lambda n: (names.count(n), n[:1].isupper(), len(n))) if names else ""
+            if not with_map:
+                return lv, name, ""
             anchor = self.coord_anchor or vision.find_coord_anchor(frame)
             return lv, name, textread.map_name(frame, anchor)
         except Exception as e:
@@ -472,16 +478,53 @@ class HuntingBot:
         lv, name, mp = self._read_target_text(frame)
         return avoid.store.add(line, name=name, level=lv, map_name=mp, source=source)
 
+    def _monster_label(self, frame, line):
+        """(level, name) of the targeted monster. Read once per name picture (OCR is slow), then remembered."""
+        if line is None:
+            return "", ""
+        g = avoid.grey(line)
+        cache = self.__dict__.setdefault("_name_cache", [])
+        for cg, lv, name in cache:
+            if avoid.same_name(g, cg):
+                return lv, name
+        lv, name, _ = self._read_target_text(frame, with_map=False)
+        cache.append((g, lv, name))
+        del cache[:-40]
+        return lv, name
+
+    def _log_kill(self):
+        """ "Berhasil membunuh Lv 20 <name>", counted per monster (avoid.yaml). A kill of a monster on the
+        avoid list (put there automatically) takes it off: it was no problem monster."""
+        line, frame = getattr(self, "_fight_line", None), getattr(self, "_fight_frame", None)
+        self._fight_line = self._fight_frame = None
+        lv, name = self._monster_label(frame, line) if frame is not None else ("", "")
+        label = _label(lv, name)
+        n, removed = avoid.store.record_kill(line, name=name, level=lv) if line is not None else (0, None)
+        log.info("Berhasil membunuh %s%s. Total kill: %d", label, f" (ke-{n})" if n else "", self.stats["kills"])
+        if removed:
+            log.info("%s ada di daftar hindari tapi berhasil dibunuh -> anomali, dihapus dari daftar hindari",
+                     _label(removed["level"], removed["name"]) if removed["name"] else label)
+            self._note("✔", f"{label} dihapus dari daftar hindari (bisa dibunuh)")
+
     def _remember_bad_target(self, frame, mp=None):
         """A target got stuck: avoid every monster with that name from now on (saved, also after a restart).
         Not when MP is (almost) empty: then the skill simply didn't come out, the monster itself was fine."""
         if mp is not None and mp < 0.10:
             return
+        line = self._target_line(frame)
+        kills = avoid.store.kills(line)
+        if kills >= avoid.KILLED_OK:
+            lv, name = self._monster_label(frame, line)
+            label = _label(lv, name)
+            log.info("Monster macet: %s, tapi sudah %d kali berhasil dibunuh -> anomali (terhalang sesaat?), "
+                     "TIDAK dimasukkan ke daftar hindari", label, kills)
+            self._note("ℹ", f"{label} macet sekali, biasanya bisa dibunuh -> tidak dihindari")
+            return
         res = self.avoid_target(frame, "auto")
         if not res:
             return
         e, new = res
-        label = ("Lv %s %s" % (e["level"], e["name"])).replace("Lv  ", "").strip() or "monster ini"
+        label = _label(e["level"], e["name"])
         log.info("Monster macet -> %s disimpan di daftar hindari%s (hapus di Pengaturan > Hindari)",
                  label, " (" + e["map"] + ")" if e["map"] else "")
         self._note("⛔", f"Hindari {label}" + (" (disimpan)" if new else ""))
@@ -492,6 +535,15 @@ class HuntingBot:
             return False
         e = avoid.store.find(self._target_line(frame))
         if e is None:
+            return False
+        if not e.get("checked", True):
+            # saved before kills were counted: maybe a normal monster that got stuck once. Fight it: killed ->
+            # it comes off the list, stuck again -> it stays (checked)
+            seen = self.__dict__.setdefault("_recheck_logged", set())
+            if e["id"] not in seen:
+                seen.add(e["id"])
+                log.info("%s ada di daftar hindari (lama, belum pasti) -> dicoba sekali lagi",
+                         _label(e["level"], e["name"]))
             return False
         tried = self.__dict__.setdefault("_label_tried", set())
         if (not e["map"] or not e["level"] or not e["name"]) and e["id"] not in tried:
@@ -1257,6 +1309,8 @@ class HuntingBot:
         now = time.time()
         if not check or now < self._kb_check_at:
             return
+        if getattr(getattr(self, "captcha", None), "open", False):
+            return                      # the captcha input box has the keyboard on purpose: no Esc
         self._kb_check_at = now + 2.0
         self.release_stuck_keys()
         if not check():
@@ -1289,10 +1343,7 @@ class HuntingBot:
         self.stats.update(hp=hp, mp=mp)
         self.read_exp(frame)
         now = time.time()
-        prev = getattr(self, "_hp_prev", None)
-        if hp is not None and prev is not None and hp < prev - 0.015:
-            self._hit_at = now                  # HP went down: something is hitting the character
-        self._hp_prev = hp
+        self._detect_hit(hp, now)
         if self.acfg.get("enabled", True):
             self._track(frame, now)
         if self.death:
@@ -1338,16 +1389,32 @@ class HuntingBot:
                 self.stats["unstuck"] += 1
                 self.roam(frame, reason)
                 return True
+            if not self.was_targeting:
+                self._fight_line, self._fight_frame = self._target_line(frame), frame
             self.was_targeting = True
+            self._last_thp = self.target_hp(frame)
             self.use_skill()
         else:
             self.stats["target"] = False
-            if self.was_targeting:
+            last_hp = getattr(self, "_last_thp", 0.0) or 0.0
+            if self.was_targeting and last_hp >= LOST_TARGET_HP:
+                # the target bar went away while the monster still had much HP: not dead, the target was lost
+                # (deselected / out of sight). Not a kill: Tab picks it (or the nearest one) again
+                self.was_targeting = False
+                self._fight_line = self._fight_frame = None
+                self.stats["lost"] = self.stats.get("lost", 0) + 1
+                log.info("Target lepas padahal HP monster masih %d%% (belum mati) -> tidak dihitung kill, "
+                         "cari/serang lagi", round(last_hp * 100))
+            elif self.was_targeting:
                 self.stats["kills"] += 1
-                log.info("Monster mati. Total kill: %d", self.stats["kills"])
+                try:
+                    self._log_kill()
+                except Exception as e:          # the kill record must never stop the hunting
+                    log.warning("Catat kill gagal (%s) -> lanjut berburu. Total kill: %d", e, self.stats["kills"])
                 self._no_damage = 0
                 self.was_targeting = False
                 self._after_kill = True
+            self._last_thp = 0.0
             self.target_since = self.target_low = self.target_progress_at = None
             # a monster close by always comes first (Tab picks the nearest one, also one that is hitting the
             # character); only when none is in reach does the character walk (one step per tick) back to the
@@ -1356,7 +1423,17 @@ class HuntingBot:
             self.doing("Cari monster")
             # dragged very far from the spot (Tab kept picking the next monster further away): walk back and
             # only fight what is hitting the character, until it is back within twice the limit
-            if self._very_far(frame) and now - getattr(self, "_hit_at", 0.0) > 3.0:
+            # being hit: kill the attacker first, walk back only when nothing has hit for SAFE_AFTER_HIT s
+            if self._under_attack(now):
+                if self.homing:
+                    log.info("Diserang saat balik ke titik -> lawan dulu monster yang menyerang, balik setelah aman")
+                    self.homing = None
+                self.doing("Diserang -> cari penyerang")
+                if self.acquire_target(frame):
+                    self.find_failures = 0
+                self._sleep(self.cfg["timing"].get("tick", 0.15))
+                return True
+            if self._very_far(frame):
                 if self._home_check(frame, now, after_kill=True):
                     self._sleep(self.cfg["timing"].get("tick", 0.15))
                     return True
@@ -1374,6 +1451,25 @@ class HuntingBot:
                     self.roam(frame)
         self._sleep(self.cfg["timing"].get("tick", 0.15))
         return True
+
+    def _detect_hit(self, hp, now):
+        """Something is hitting the character: HP below the highest HP of the last few seconds. Compared over a
+        window (not tick to tick): small hits on a character with much HP (1 hit = under 1%) and damage that
+        comes bit by bit were not seen before, and the bot walked back to its spot while being beaten."""
+        if hp is None:
+            return
+        hist = self.__dict__.setdefault("_hp_hist", collections.deque())
+        hist.append((now, hp))
+        while hist and now - hist[0][0] > HIT_WINDOW:
+            hist.popleft()
+        if hp < max(v for _, v in hist) - HIT_DROP:
+            self._hit_at = now                  # HP went down: something is hitting the character
+            # count it once: the lower HP is the new reference, a further drop is the next hit
+            hist.clear()
+            hist.append((now, hp))
+
+    def _under_attack(self, now):
+        return now - getattr(self, "_hit_at", 0.0) < SAFE_AFTER_HIT
 
     def _target_stuck(self, frame, now):
         """Reason to give up on the current target, or None."""
@@ -1466,6 +1562,13 @@ class HuntingBot:
         if not cal["regions"]["target_bar"]:
             raise RuntimeError("Bar HP monster tidak ketemu. Pastikan ada monster di dekat karakter.")
         return cal
+
+
+def _label(lv, name):
+    """ "Lv 20 Bambooboo"; whatever of it could be read."""
+    if lv and name:
+        return f"Lv {lv} {name}"
+    return name or (f"monster Lv {lv}" if lv else "monster (nama tidak terbaca)")
 
 
 def _ui_zone(x, y, w, h):

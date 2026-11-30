@@ -19,8 +19,16 @@ Bot hunting untuk Odyssey Luna (https://play.odysseyluna.com/) dengan tampilan a
   - **Safe zone**: bangkit di safe zone, duduk (Ctrl+8) sampai HP & MP penuh, lalu jalan balik ke
     koordinat tempat mati (dibaca dari pojok kanan atas) dan lanjut berburu.
   - **Berhenti**: bot berhenti.
-- **Captcha otomatis**: kalau jendela "Verify Captcha" muncul, angka di dalamnya dibaca dengan OCR bawaan Windows
-  (tanpa internet, tanpa API key), diketik ke kotak isian, lalu OK diklik. Atur di Pengaturan > **Captcha**.
+- **Captcha otomatis (tanpa AI, tanpa internet)**: kalau jendela "Verify Captcha" muncul, muncul **notifikasi Windows**
+  dan jendela bot dibawa ke depan. Angkanya dibaca dua cara yang dibandingkan per angka: contoh gambar angka 0-9
+  (template matching) dan OCR Windows. Selama captcha terbuka bot tidak menekan tombol apa pun.
+  - Gagal 3x: bot menunggu Anda mengisi manual. Jawaban Anda (dibaca dari kotak isian) **dipelajari**: angka-angkanya
+    jadi contoh baru (`captcha-log/angka/`), jadi captcha serupa terbaca benar berikutnya. Jawaban bot yang benar juga
+    dipelajari.
+  - **Setiap percobaan dicatat** di `captcha-log/captcha.xlsx`: waktu, jendela, akun, karakter, gambar captcha,
+    tebakan contoh angka, tebakan OCR, kode diketik, hasil. Sheet Ringkasan: akurasi per akun.
+  - Developer: captcha yang pernah salah → salin gambarnya ke `tests/captcha/<jawaban-benar>.png`, lalu
+    `python tests/test_captcha.py --seed` (contoh angka bawaan) dan `python tests/test_captcha.py` (uji).
 - Berhenti otomatis setelah sekian menit.
 
 ## Versi .exe
@@ -39,7 +47,7 @@ build-installer.bat 1.0.1
 ```
 - Hasilnya `installer/LunaHuntingBot-Setup-<versi>.exe`. Bagikan file ini saja.
 - **Naikkan nomor versi setiap rilis.** Pakai format `MAJOR.MINOR.PATCH`: perbaikan bug = PATCH, fitur baru = MINOR.
-  Rilis terakhir: **1.1.0** (2026-11-30): captcha otomatis (OCR Windows).
+  Rilis terakhir: **1.2.0** (2026-12-01): captcha tanpa AI yang belajar sendiri + catatan Excel + notifikasi; perbaikan daftar hindari, log kill, lawan penyerang dulu sebelum balik.
 - Skrip ini build PyInstaller ke `build/installer-dist/` (terpisah dari `dist/`, jadi data Anda di `dist/` aman
   dan tidak perlu backup). Setelah itu Inno Setup mengompilasi [installer.iss](installer.iss).
 - Butuh Inno Setup 6. Kalau belum ada: `winget install JRSoftware.InnoSetup`.

@@ -20,3 +20,4 @@ avoid-*.yaml
 
 # screenshot & log uji coba
 calib/
+captcha-log/
