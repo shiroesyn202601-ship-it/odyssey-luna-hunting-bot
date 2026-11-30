@@ -1,0 +1,22 @@
+# hasil build
+build/
+dist/
+installer/
+__pycache__/
+*.pyc
+
+# data pribadi pengguna (login, akun, pengaturan, log)
+browser-profile/
+browser-profile-*/
+accounts.yaml
+config.yaml
+config.yaml.bak
+config-*.yaml
+avoid.yaml
+avoid-*.yaml
+*.log
+.instance-*.lock
+.instance-*.json
+
+# screenshot & log uji coba
+calib/

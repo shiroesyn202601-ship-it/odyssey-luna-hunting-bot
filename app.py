@@ -1,0 +1,1554 @@
+"""Luna Hunting Bot - aplikasi Windows (UI)."""
+import copy
+import logging
+import queue
+import sys
+import time
+from pathlib import Path
+from tkinter import messagebox
+
+import customtkinter as ctk
+import cv2
+import tkinter as tk
+
+from PIL import Image, ImageTk
+
+from lunabot import accounts, avoid, config, instance
+from lunabot.screen import set_dpi_aware
+from lunabot.idle_watch import IdleWatch
+from lunabot.worker import BotWorker
+
+SLOT_KEYS = [str(i) for i in range(1, 10)] + ["0"] + [f"C+{i}" for i in range(1, 10)] + ["C+0"]
+MODES = {"Chrome milik bot  ★": "browser", "Chrome biasa": "window"}
+MODE_INFO = {
+    "browser": (
+        "✔  PC tetap bisa dipakai — misal sambil nonton YouTube\n\n"
+        "• Bot membuka jendela Chrome sendiri. Login sekali di situ (tersimpan untuk berikutnya).\n"
+        "• Jendela boleh disembunyikan / ketutup jendela lain; tombol & klik bot tidak bentrok dengan Anda.\n"
+        "• Buka YouTube dll. di Chrome Anda sendiri — JANGAN buka tab lain di jendela Chrome milik bot.\n"
+        "• Jangan main game ini di Chrome biasa dengan akun yang sama (bisa ke-logout).\n"
+        "• Jangan biarkan PC sleep/hibernate. Kalau PC berat, bot bisa telat minum potion."),
+    "window": (
+        "⚠  Bot membaca Chrome yang sudah Anda buka, tapi PC TIDAK bisa dipakai\n\n"
+        "• Jendela game harus tampil di depan; kalau ketutup/di-minimize, bot berhenti sementara.\n"
+        "• Bot memakai keyboard & mouse asli, jadi tombolnya bisa nyasar ke aplikasi lain.\n"
+        "• Judul tab harus mengandung \"Odyssey Luna - Google Chrome\"."),
+}
+PREVIEW_W = 480
+PREVIEW_H = PREVIEW_W * 9 // 16
+FONT = "Segoe UI"
+
+# ---------- palette: the game's own UI (deep blue panels, light-blue frames, glossy blue buttons) ----------
+BG = "#061634"
+SURFACE = "#0b2c62"          # panel (hotbar / info boxes)
+SURFACE2 = "#103a7c"
+BORDER = "#5fa8de"           # light-blue panel frame
+TEXT = "#ffffff"
+MUTED = "#a6c8ec"
+ACCENT = "#1d6ad0"           # game button blue
+ACCENT_HOVER = "#2c8be0"
+TITLE = "#04307f"            # panel title bar
+GOLD = "#f6c94e"             # game's yellow text / selected frame
+GREEN = "#23a85e"
+GREEN_HOVER = "#2cc06d"
+AMBER = "#e8962a"
+AMBER_HOVER = "#f4a83c"
+RED = "#ff4d5e"
+BLUE = "#4fb0ff"
+DISABLED = "#0d2850"         # a button that can't be used now
+DISABLED_TEXT = "#5f7fa8"
+
+PANEL_SIZES = {"Normal": 500, "Besar": 640}       # bot panel width when the game is inside the app
+DEATH_ACTIONS = {"Here!": "here", "Safe zone": "safe", "Berhenti": "stop"}
+STATUS_COLORS = {"Berburu": GREEN, "Istirahat": BLUE, "Bangkit...": RED, "Pause": AMBER, "Kalibrasi...": ACCENT, "Membuka game...": BLUE, "Login otomatis...": BLUE}
+
+ctk.set_appearance_mode("dark")
+ctk.set_default_color_theme("blue")
+
+
+def _apply_theme():
+    """Recolor the default widgets so every control matches the palette."""
+    t = ctk.ThemeManager.theme
+
+    def put(widget, **kw):
+        for k, v in kw.items():
+            t[widget][k] = [v, v]
+
+    put("CTk", fg_color=BG)
+    put("CTkFrame", fg_color=SURFACE, top_fg_color=SURFACE, border_color=BORDER)
+    put("CTkLabel", text_color=TEXT)
+    put("CTkButton", fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=TEXT, border_color=BORDER,
+        text_color_disabled=DISABLED_TEXT)
+    put("CTkEntry", fg_color=SURFACE2, border_color=BORDER, text_color=TEXT)
+    put("CTkOptionMenu", fg_color=SURFACE2, button_color=BORDER, button_hover_color=ACCENT, text_color=TEXT)
+    put("DropdownMenu", fg_color=SURFACE2, hover_color=ACCENT, text_color=TEXT)
+    put("CTkCheckBox", fg_color=ACCENT, hover_color=ACCENT_HOVER, border_color=MUTED, text_color=TEXT)
+    put("CTkSwitch", progress_color=ACCENT, fg_color=BORDER, text_color=TEXT)
+    put("CTkSlider", fg_color=BORDER, progress_color=ACCENT, button_color=TEXT, button_hover_color=GOLD)
+    put("CTkProgressBar", fg_color=SURFACE2, border_color=BORDER)
+    put("CTkScrollbar", button_color=BORDER, button_hover_color=ACCENT)
+    put("CTkScrollableFrame", label_fg_color=SURFACE)
+    put("CTkTextbox", fg_color=BG, border_color=BORDER, text_color=TEXT,
+        scrollbar_button_color=BORDER, scrollbar_button_hover_color=ACCENT)
+    put("CTkSegmentedButton", fg_color=SURFACE2, selected_color=ACCENT, selected_hover_color=ACCENT_HOVER,
+        unselected_color=SURFACE2, unselected_hover_color=BORDER, text_color=TEXT)
+
+
+def F(size=13, weight="normal"):
+    return ctk.CTkFont(family=FONT, size=size, weight=weight)
+
+
+class QueueLogHandler(logging.Handler):
+    def __init__(self, q):
+        super().__init__()
+        self.q = q
+
+    def emit(self, record):
+        self.q.put((record.levelno, self.format(record)))
+
+
+class App(ctk.CTk):
+    def __init__(self):
+        _apply_theme()
+        super().__init__()
+        instance.claim()                    # copy #1, #2, ... of the app: own Chrome profile, own log
+        self.title("Luna Hunting Bot" + instance.title_suffix())
+        self.geometry("1180x740")
+        self.minsize(1080, 680)
+        ico = config.BUNDLE / "icon.ico"
+        if ico.exists():
+            self.iconbitmap(str(ico))
+
+        self.cfg = config.load()
+        self.log_q = queue.Queue()
+        h = QueueLogHandler(self.log_q)
+        h.setFormatter(logging.Formatter("%(asctime)s  %(message)s", "%H:%M:%S"))
+        logger = logging.getLogger("lunabot")
+        logger.setLevel(logging.INFO)
+        logger.addHandler(h)
+        logger.addHandler(logging.FileHandler(instance.log_path(), encoding="utf-8"))
+        if instance.SLOT > 1:
+            logger.info("Aplikasi #%d: profil Chrome sendiri (%s) & pengaturan bot sendiri (%s).", instance.SLOT,
+                        instance.profile_name((self.cfg.get("browser") or {}).get("profile_dir", "browser-profile")),
+                        config.current_path().name)
+
+        ui = self.cfg.get("ui") or {}
+        self.combined = self.cfg.get("mode", "browser") == "browser" and ui.get("combined", True)
+        self.worker = BotWorker(copy.deepcopy(self.cfg))
+        self.worker.show_preview = not self.combined     # game visible itself: no extra screen grabs
+        self.worker.slot = instance.SLOT
+        self.worker.account = self._pick_account()       # account this window logs in with (or None)
+        self.worker.account_chosen = "--account" in sys.argv
+        self.worker.login_override = self._login_override()
+        instance.set_account(self.worker.account["username"] if self.worker.account else "")
+        self.worker.start()
+        self._hidden = False
+        self._wrap = 420 if self.combined else 480
+        self.preview = None
+        if self.combined:
+            self._build_combined(ui)
+        else:
+            self.grid_columnconfigure(0, weight=0)
+            self.grid_columnconfigure(1, weight=1)
+            self.grid_rowconfigure(1, weight=1)
+            self._build_header()
+            self._build_left()
+            self._build_right()
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self._idle = IdleWatch()
+        self._active_at = time.time()       # last hunting progress (kill / EXP) or user touch on this window
+        self._progress = None
+        self._idle_warned = False
+        self.after(200, self.refresh)
+        self._shown_frame = None
+        self._big = None
+        self.after(250, self.refresh_preview)
+        if "--open" in sys.argv:            # started by "Buka Game Lagi": open the game right away
+            self.after(1500, self.open_game)
+
+    @staticmethod
+    def _logo(size):
+        try:
+            img = Image.open(config.BUNDLE / "icon.ico").convert("RGBA")
+            return ctk.CTkImage(light_image=img, dark_image=img, size=(size, size))
+        except Exception:
+            return None
+
+    # ================= ONE WINDOW: bot panel left, game right =================
+    def _build_combined(self, ui):
+        self.panel_size = ctk.StringVar(value=ui.get("panel") if ui.get("panel") in PANEL_SIZES else "Normal")
+        self.grid_columnconfigure(0, weight=0)
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+        self.sidebar = ctk.CTkFrame(self, fg_color=BG, corner_radius=0, width=PANEL_SIZES[self.panel_size.get()])
+        self.sidebar.grid(row=0, column=0, sticky="nsw")
+        self.sidebar.pack_propagate(False)
+        self._build_header(self.sidebar)
+        self._build_left(self.sidebar)
+        self._build_right(self.sidebar)
+
+        self.game_host = tk.Frame(self, bg="#000000", highlightthickness=0, bd=0)
+        self.game_host.grid(row=0, column=1, sticky="nsew")
+        self.game_ph = ctk.CTkLabel(self.game_host, text="\nGame akan tampil di sini\nKlik  \u201cBuka Game\u201d  di panel kiri",
+                                    image=self._logo(96), compound="top", font=F(15), text_color=MUTED,
+                                    fg_color="#000000")
+        self.game_ph.place(relx=0.5, rely=0.5, anchor="center")
+        self.game_host.bind("<Configure>", lambda _: self._schedule_fit())
+        self._fit_job = None
+
+        # privacy cover: a plain screen over the game; the game keeps running (and the bot keeps seeing it)
+        self.cover = tk.Frame(self.game_host, bg=BG, highlightthickness=0, bd=0)
+        box = ctk.CTkFrame(self.cover, fg_color=SURFACE, corner_radius=14, border_width=1, border_color=BORDER)
+        box.place(relx=0.5, rely=0.5, anchor="center")
+        ctk.CTkLabel(box, text="Layar disembunyikan", font=F(15, "bold"), text_color=MUTED).pack(padx=40, pady=(22, 4))
+        ctk.CTkLabel(box, text="Bot tetap berjalan di belakang.", font=F(12), text_color=MUTED).pack(padx=40)
+        ctk.CTkButton(box, text="Tampilkan Game", width=160, height=36, corner_radius=10, font=F(13, "bold"),
+                      command=self.toggle_game).pack(pady=(14, 22))
+        # ON / PAUSE toast: a see-through popup over the game for a moment when the bot starts or pauses (a
+        # window of the app, not part of the page: the bot's screenshots of the game never contain it)
+        self.toast = Overlay(self, alpha=0.75, font_size=28)
+        self.feed = ActionFeed(self)            # what the bot pressed / clicked and why, right-middle
+        self._badge_state = None
+        self._toast_job = None
+        self.game_hidden = bool(ui.get("hide_game", False))
+        if self.game_hidden:
+            self.after(200, self._apply_cover)
+        self.bind("<Control-h>", lambda _: self.toggle_game())
+        # a normal maximized window: title bar with minimize / maximize / close stays
+        self.after(150, lambda: self.state("zoomed"))
+
+    def _schedule_fit(self):
+        if self._fit_job:
+            self.after_cancel(self._fit_job)
+        self._fit_job = self.after(120, self._fit_game)
+
+    def _fit_game(self):
+        self._fit_job = None
+        io = self.worker.io
+        if io is not None and getattr(io, "embedded", False):
+            io.resize(self.game_host.winfo_width(), self.game_host.winfo_height())
+
+
+    def set_panel_size(self, name):
+        self.sidebar.configure(width=PANEL_SIZES[name])
+        saved = config.load()
+        saved.setdefault("ui", {})["panel"] = name      # remembered without touching other unsaved settings
+        config.save(saved)
+        self.cfg.setdefault("ui", {})["panel"] = name
+
+    def open_game(self):
+        if self.combined:
+            self.update_idletasks()
+            self.worker.send("open", (self.game_host.winfo_id(), self.game_host.winfo_width(),
+                                      self.game_host.winfo_height()))
+        else:
+            self.worker.send("open")
+
+    # ================= HEADER =================
+    def _build_header(self, parent=None):
+        # a title bar like the game's windows: deep blue with a light-blue frame
+        bar = ctk.CTkFrame(parent or self, fg_color=TITLE, corner_radius=8, border_width=2, border_color=BORDER)
+        if parent:
+            bar.pack(fill="x", padx=12, pady=(10, 2))
+        else:
+            bar.grid(row=0, column=0, columnspan=2, sticky="ew", padx=20, pady=(12, 4))
+        head = ctk.CTkFrame(bar, fg_color="transparent")
+        head.pack(fill="x", padx=10, pady=8)
+        head.grid_columnconfigure(1, weight=1)
+
+        logo = self._logo(42)
+        ctk.CTkLabel(head, text="" if logo else "☾", image=logo, font=F(34), text_color=GOLD, width=46).grid(
+            row=0, column=0, rowspan=2, padx=(0, 12))
+        title = ctk.CTkFrame(head, fg_color="transparent")
+        title.grid(row=0, column=1, sticky="w")
+        ctk.CTkLabel(title, text="LUNA", font=F(21, "bold"), text_color=GOLD).pack(side="left")
+        ctk.CTkLabel(title, text=" HUNTING BOT", font=F(21, "bold")).pack(side="left", padx=(4, 0))
+        self.account_lbl = ctk.CTkLabel(head, text="", font=F(12, "bold"), text_color=MUTED)
+        self.account_lbl.grid(row=1, column=1, sticky="w")
+        self._show_account()
+
+        pill = ctk.CTkFrame(head, fg_color=SURFACE, corner_radius=18, border_width=1, border_color=BORDER)
+        pill.grid(row=0, column=2, rowspan=2, sticky="e")
+        self.status_dot = ctk.CTkLabel(pill, text="●", font=F(16), text_color=MUTED)
+        self.status_dot.pack(side="left", padx=(14, 6), pady=6)
+        self.status_lbl = ctk.CTkLabel(pill, text="", font=F(13, "bold"))
+        self.status_lbl.pack(side="left", padx=(0, 16), pady=6)
+
+    # ================= LEFT: preview, status, controls =================
+    def _build_left(self, parent=None):
+        if parent:
+            left = ctk.CTkFrame(parent, fg_color="transparent")
+            left.pack(fill="x", padx=16)
+            self._build_panel_switch(left)
+        else:
+            # fixed width, so long numbers in the stat cards never push the settings panel aside
+            left = ctk.CTkFrame(self, fg_color="transparent", width=PREVIEW_W + 14)
+            left.grid(row=1, column=0, sticky="nsew", padx=(20, 8), pady=(4, 16))
+            left.pack_propagate(False)
+            self._build_preview(left)
+        self._build_status(left)
+
+    def _build_panel_switch(self, left):
+        row = ctk.CTkFrame(left, fg_color="transparent")
+        row.pack(fill="x", pady=(6, 0))
+        ctk.CTkLabel(row, text="PANEL", font=F(10, "bold"), text_color=MUTED).pack(side="left")
+        ctk.CTkSegmentedButton(row, values=list(PANEL_SIZES), variable=self.panel_size, font=F(11, "bold"),
+                               height=26, command=self.set_panel_size).pack(side="left", padx=(8, 0))
+
+    def _build_preview(self, left):
+        pv = ctk.CTkFrame(left, corner_radius=12, border_width=1)
+        pv.pack(fill="x")
+        self.preview = ctk.CTkLabel(
+            pv, text="\nPreview game muncul di sini\nKlik  “Buka Game”  untuk mulai",
+            image=self._logo(72), compound="top",
+            width=PREVIEW_W, height=PREVIEW_H, fg_color=BG, corner_radius=10,
+            font=F(13), text_color=MUTED)
+        self.preview.pack(padx=6, pady=6)
+        self.preview.bind("<Double-Button-1>", lambda _: self.open_big_preview())
+        ctk.CTkButton(pv, text="⛶", width=34, height=30, corner_radius=8, font=F(16, "bold"),
+                      fg_color=SURFACE2, hover_color=ACCENT, border_width=1, border_color=BORDER,
+                      command=self.open_big_preview).place(relx=1.0, x=-14, y=14, anchor="ne")
+
+    def _build_status(self, left):
+        # step guide
+        steps = ctk.CTkFrame(left, fg_color="transparent")
+        steps.pack(fill="x", pady=(10, 0))
+        self.step_lbls = []
+        for i, name in enumerate(("Buka Game", "Masuk Map", "Kalibrasi", "Mulai")):
+            lbl = ctk.CTkLabel(steps, text="", font=F(11, "bold"), corner_radius=12, height=26)
+            lbl.grid(row=0, column=i * 2, sticky="ew")
+            steps.grid_columnconfigure(i * 2, weight=1, uniform="step")
+            if i < 3:
+                ctk.CTkLabel(steps, text="›", font=F(16, "bold"), text_color=BORDER, width=18).grid(row=0,
+                                                                                                    column=i * 2 + 1)
+            self.step_lbls.append((lbl, name))
+
+        # HP / MP / EXP
+        bars = ctk.CTkFrame(left, fg_color="transparent")
+        bars.pack(fill="x", pady=(10, 0))
+        self.hp_bar, self.hp_lbl = self._bar_card(bars, "HP", RED, 0)
+        self.mp_bar, self.mp_lbl = self._bar_card(bars, "MP", BLUE, 1)
+        self.exp_bar, self.exp_lbl = self._bar_card(bars, "EXP", GOLD, 2)
+
+        # session stats
+        stats = ctk.CTkFrame(left, fg_color="transparent")
+        stats.pack(fill="x", pady=(8, 0))
+        self.stat_lbls = {}
+        for i, (k, t, color) in enumerate([("kills", "KILL", GOLD), ("kph", "KILL/JAM", GOLD),
+                                           ("xph", "EXP/JAM", GOLD), ("eta", "NAIK LEVEL", TEXT),
+                                           ("time", "WAKTU", TEXT)]):
+            f = ctk.CTkFrame(stats, corner_radius=10, border_width=1)
+            f.grid(row=0, column=i, padx=(0 if i == 0 else 6, 0), sticky="ew")
+            stats.grid_columnconfigure(i, weight=1, uniform="stat")
+            ctk.CTkLabel(f, text=t, font=F(10, "bold"), text_color=MUTED).pack(pady=(6, 0))
+            self.stat_lbls[k] = ctk.CTkLabel(f, text="-", font=F(16, "bold"), text_color=color)
+            self.stat_lbls[k].pack(pady=(0, 6))
+
+        # main action
+        act = ctk.CTkFrame(left, fg_color="transparent")
+        act.pack(fill="x", pady=(10, 0))
+        act.grid_columnconfigure(0, weight=1)
+        self.btn_main = ctk.CTkButton(act, text="", height=48, corner_radius=12, font=F(17, "bold"),
+                                      command=self.toggle_run)
+        self.btn_main.grid(row=0, column=0, sticky="ew")
+        dur = ctk.CTkFrame(act, corner_radius=12, border_width=1)
+        dur.grid(row=0, column=1, sticky="ns", padx=(8, 0))
+        ctk.CTkLabel(dur, text="BERHENTI SETELAH", font=F(9, "bold"), text_color=MUTED).pack(padx=12, pady=(5, 0))
+        drow = ctk.CTkFrame(dur, fg_color="transparent")
+        drow.pack(padx=10, pady=(0, 5))
+        self.duration = ctk.CTkEntry(drow, width=52, height=24, justify="center", border_width=1, font=F(13, "bold"))
+        self.duration.insert(0, "0")
+        self.duration.pack(side="left")
+        ctk.CTkLabel(drow, text=" menit", font=F(11), text_color=MUTED).pack(side="left")
+
+        # secondary actions
+        row = ctk.CTkFrame(left, fg_color="transparent")
+        row.pack(fill="x", pady=(8, 0))
+        ghost = dict(height=36, corner_radius=10, fg_color=SURFACE, hover_color=SURFACE2, border_width=1,
+                     border_color=BORDER, font=F(13, "bold"))
+        self.btn_open = ctk.CTkButton(row, text="Buka Game", command=self.open_game, **ghost)
+        self.btn_cal = ctk.CTkButton(row, text="Kalibrasi", command=lambda: self.worker.send("calibrate"), **ghost)
+        self.btn_vis = ctk.CTkButton(row, text="", command=self.toggle_window, **ghost)
+        self.btn_reset = ctk.CTkButton(row, text="Reset", width=64, command=lambda: self.worker.send("reset_stats"),
+                                       **ghost)
+        for i, b in enumerate((self.btn_open, self.btn_cal, self.btn_vis, self.btn_reset)):
+            b.grid(row=0, column=i, padx=(0 if i == 0 else 8, 0), sticky="ew")
+            row.grid_columnconfigure(i, weight=0 if b is self.btn_reset else 1)
+        if self.cfg.get("mode", "browser") == "browser":
+            self.btn_new = ctk.CTkButton(left, text="+  Buka Game Lagi  (jendela baru, akun lain)",
+                                         command=self.open_another, **ghost)
+            self.btn_new.pack(fill="x", pady=(8, 0))
+
+    # ----- which game account this window uses -----
+    def _pick_account(self):
+        """--account N from "Buka Game Lagi" (0 = none); started by hand: the account with this window's
+        number, unless another window already has it open."""
+        argv = sys.argv
+        if "--account" in argv:
+            try:
+                n = int(argv[argv.index("--account") + 1])
+            except (IndexError, ValueError):
+                n = 0
+            return accounts.by_number(n) if n > 0 else None
+        acc = accounts.for_window(instance.SLOT)
+        if acc and acc["username"] in accounts_in_use_elsewhere():
+            return None
+        return acc
+
+    @staticmethod
+    def _login_override():
+        """--login S,C,CH from "Buka Game Lagi": server, character, channel for this window only."""
+        argv = sys.argv
+        if "--login" not in argv:
+            return None
+        try:
+            sv, ch, cn = (int(v) for v in argv[argv.index("--login") + 1].split(","))
+            return {"server": min(3, max(1, sv)), "character": min(5, max(1, ch)), "channel": min(3, max(1, cn))}
+        except (IndexError, ValueError):
+            return None
+
+    def _show_account(self):
+        acc = self.worker.account
+        if acc:
+            text, color = f"👤  Akun: {acc['username']}", GOLD
+        else:
+            text, color = "👤  Login manual (tanpa akun)", MUTED
+        self.account_lbl.configure(text=text, text_color=color)
+
+    def open_another(self):
+        """"Buka Game Lagi": choose an account that no window has open yet, or none."""
+        AccountPicker(self)
+
+    def launch_window(self, account_number, login=None):
+        """Start one more copy of the app: it takes the next number (#2, #3, ...), its own Chrome profile
+        (made from an existing one, no new download), opens its game right away and logs in with account
+        `account_number` (0 = no account, log in by hand)."""
+        import subprocess
+        args = ["--open", "--account", str(account_number)]
+        if login and account_number:            # server, character, channel picked in the dialog
+            args += ["--login", "%d,%d,%d" % tuple(login)]
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable] + args
+        else:
+            cmd = [sys.executable, str(Path(__file__).resolve())] + args
+        try:
+            subprocess.Popen(cmd, cwd=str(config.ROOT))
+            logging.getLogger("lunabot").info("Membuka aplikasi baru untuk game berikutnya...")
+            self.btn_new.configure(state="disabled", text="Membuka jendela baru...")
+            self.after(6000, lambda: self.btn_new.configure(
+                state="normal", text="+  Buka Game Lagi  (jendela baru, akun lain)"))
+        except Exception as e:
+            messagebox.showerror("Luna Hunting Bot", f"Gagal membuka aplikasi baru:\n\n{e}", parent=self)
+
+    def _bar_card(self, parent, name, color, col):
+        f = ctk.CTkFrame(parent, corner_radius=10, border_width=1)
+        f.grid(row=0, column=col, padx=(0 if col == 0 else 6, 0), sticky="ew")
+        parent.grid_columnconfigure(col, weight=1, uniform="bar")
+        top = ctk.CTkFrame(f, fg_color="transparent")
+        top.pack(fill="x", padx=10, pady=(6, 2))
+        ctk.CTkLabel(top, text=name, font=F(12, "bold"), text_color=color).pack(side="left")
+        lbl = ctk.CTkLabel(top, text="-", font=F(12, "bold"))
+        lbl.pack(side="right")
+        bar = ctk.CTkProgressBar(f, progress_color=color, height=10, corner_radius=5)
+        bar.set(0)
+        bar.pack(fill="x", padx=10, pady=(0, 10))
+        return bar, lbl
+
+    # ================= RIGHT: settings & log =================
+    def _build_right(self, parent=None):
+        right = ctk.CTkFrame(parent or self, fg_color="transparent")
+        if parent:
+            right.pack(fill="both", expand=True, padx=16, pady=(10, 14))
+        else:
+            right.grid(row=1, column=1, sticky="nsew", padx=(8, 20), pady=(4, 16))
+        right.grid_rowconfigure(0, weight=1)
+        right.grid_columnconfigure(0, weight=1)
+
+        tabs = ctk.CTkTabview(right, corner_radius=12, border_width=1, border_color=BORDER, fg_color=SURFACE,
+                              segmented_button_fg_color=SURFACE2, segmented_button_selected_color=ACCENT,
+                              segmented_button_selected_hover_color=ACCENT_HOVER,
+                              segmented_button_unselected_color=SURFACE2,
+                              segmented_button_unselected_hover_color=BORDER, text_color=TEXT)
+        tabs.grid(row=0, column=0, sticky="nsew")
+        tabs._segmented_button.configure(font=F(13, "bold"), height=32)
+        self._build_skill_tab(tabs.add("⚔  Skill"))
+        self._build_buff_tab(tabs.add("✦  Buff"))
+        self._build_potion_tab(tabs.add("✚  Potion"))
+        gen_tab = tabs.add("⚙  Pengaturan")
+        self._build_general_tab(gen_tab)
+        # wrap the mode info to the panel width so it is not cut off on small windows
+        gen_tab.bind("<Configure>", lambda e: self.mode_info.configure(wraplength=max(250, e.width - 60)), add="+")
+        log_tab = tabs.add("☰  Log")
+        self.log_box = ctk.CTkTextbox(log_tab, font=ctk.CTkFont(family="Consolas", size=12), corner_radius=8,
+                                      border_width=1)
+        self.log_box.pack(fill="both", expand=True)
+        tb = self.log_box._textbox
+        tb.tag_config("warn", foreground=AMBER)
+        tb.tag_config("error", foreground=RED)
+        tb.tag_config("good", foreground=GREEN)
+        tb.tag_config("kill", foreground=GOLD)
+        self.log_box.configure(state="disabled")
+        tabs.set("☰  Log")
+
+        self.btn_save = ctk.CTkButton(right, text="💾  Simpan Pengaturan", height=42, corner_radius=12,
+                                      font=F(14, "bold"), command=self.save_settings)
+        self.btn_save.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+
+    def _hint(self, parent, text):
+        return ctk.CTkLabel(parent, text=text, wraplength=self._wrap, justify="left", font=F(12), text_color=MUTED)
+
+    def _build_skill_tab(self, tab):
+        self._hint(tab, "Skill dipakai berurutan dari atas (prioritas tertinggi di atas). "
+                        "Baris bawah skill bar = 1…0, baris atas = C+1…C+0 (Ctrl).").pack(anchor="w", pady=(4, 8))
+        head = ctk.CTkFrame(tab, fg_color="transparent")
+        head.pack(fill="x", padx=6)
+        for i, (t, w) in enumerate([("#", 30), ("AKTIF", 50), ("TOMBOL", 90), ("COOLDOWN (dtk)", 110),
+                                    ("CAST (dtk)", 100), ("", 36)]):
+            ctk.CTkLabel(head, text=t, width=w, anchor="w", font=F(10, "bold"), text_color=MUTED).grid(
+                row=0, column=i, padx=4)
+        self.skill_frame = ctk.CTkScrollableFrame(tab, fg_color="transparent")
+        self.skill_frame.pack(fill="both", expand=True)
+        self.skill_rows = []
+        for s in self.cfg.get("skills") or []:
+            self._add_skill_row(s)
+        ctk.CTkButton(tab, text="＋  Tambah skill", width=150, height=34, corner_radius=10, fg_color=SURFACE2,
+                      hover_color=BORDER, border_width=1, border_color=BORDER, font=F(13, "bold"),
+                      command=lambda: self._add_skill_row({"key": "3", "cooldown": 5, "cast_time": 1.0})).pack(
+            anchor="w", pady=8)
+
+    def _build_buff_tab(self, tab):
+        self._hint(tab, "Buff ditekan otomatis tiap sekian menit, terpisah dari rotasi skill serang. "
+                        "Semua buff langsung dipakai sekali saat bot mulai. Tidak pernah bersamaan: kalau buff & "
+                        "skill siap berbarengan, buff duluan; tiap tombol menunggu CAST tombol sebelumnya + jeda "
+                        "minimum (tab Pengaturan).").pack(anchor="w", pady=(4, 6))
+        pre = ctk.CTkFrame(tab, fg_color=SURFACE2, corner_radius=10)
+        pre.pack(fill="x", pady=(0, 8))
+        bo = self.cfg.get("buff_options") or {}
+        ctk.CTkLabel(pre, text="Sebelum buff, tekan dulu", font=F(12)).pack(side="left", padx=(10, 6), pady=6)
+        self.buff_pre_key = ctk.CTkEntry(pre, width=56, border_width=1, justify="center")
+        self.buff_pre_key.insert(0, str(bo.get("pre_key", "F1")))
+        self.buff_pre_key.pack(side="left")
+        ctk.CTkLabel(pre, text="jeda", font=F(12)).pack(side="left", padx=6)
+        self.buff_pre_delay = ctk.CTkEntry(pre, width=46, border_width=1, justify="center")
+        self.buff_pre_delay.insert(0, f"{float(bo.get('pre_delay', 0.2)):g}")
+        self.buff_pre_delay.pack(side="left")
+        ctk.CTkLabel(pre, text="detik  (kosongkan = tidak)", font=F(11), text_color=MUTED).pack(side="left", padx=6)
+        head = ctk.CTkFrame(tab, fg_color="transparent")
+        head.pack(fill="x", padx=6)
+        for i, (t, w) in enumerate([("AKTIF", 50), ("TOMBOL", 90), ("TIAP (menit)", 110), ("CAST (dtk)", 100),
+                                    ("", 36)]):
+            ctk.CTkLabel(head, text=t, width=w, anchor="w", font=F(10, "bold"), text_color=MUTED).grid(
+                row=0, column=i, padx=4)
+        self.buff_frame = ctk.CTkScrollableFrame(tab, fg_color="transparent")
+        self.buff_frame.pack(fill="both", expand=True)
+        self.buff_rows = []
+        for b in self.cfg.get("buffs") or []:
+            self._add_buff_row(b)
+        ctk.CTkButton(tab, text="＋  Tambah buff", width=150, height=34, corner_radius=10, fg_color=SURFACE2,
+                      hover_color=BORDER, border_width=1, border_color=BORDER, font=F(13, "bold"),
+                      command=lambda: self._add_buff_row({"key": "5", "interval": 600, "cast_time": 1.5})).pack(
+            anchor="w", pady=8)
+
+    def _add_buff_row(self, b):
+        if len(self.buff_rows) >= 10:
+            return
+        f = ctk.CTkFrame(self.buff_frame, fg_color=SURFACE2, corner_radius=10)
+        f.pack(fill="x", pady=3)
+        row = {"frame": f, "enabled": ctk.BooleanVar(value=b.get("enabled", True)),
+               "key": ctk.StringVar(value=str(b.get("key", "5")))}
+        ctk.CTkCheckBox(f, text="", width=50, variable=row["enabled"]).grid(row=0, column=0, padx=4, pady=6)
+        ctk.CTkOptionMenu(f, values=SLOT_KEYS, variable=row["key"], width=90).grid(row=0, column=1, padx=4)
+        row["interval"] = ctk.CTkEntry(f, width=110, border_width=1)
+        row["interval"].insert(0, f"{float(b.get('interval', 600)) / 60:g}")
+        row["interval"].grid(row=0, column=2, padx=4)
+        row["cast"] = ctk.CTkEntry(f, width=100, border_width=1)
+        row["cast"].insert(0, str(b.get("cast_time", 1.5)))
+        row["cast"].grid(row=0, column=3, padx=4)
+
+        def remove():
+            f.destroy()
+            self.buff_rows.remove(row)
+        ctk.CTkButton(f, text="✕", width=32, height=28, fg_color="transparent", hover_color="#5a2a3a",
+                      text_color=RED, command=remove).grid(row=0, column=4, padx=4)
+        self.buff_rows.append(row)
+
+    def _add_skill_row(self, s):
+        if len(self.skill_rows) >= 20:
+            return
+        f = ctk.CTkFrame(self.skill_frame, fg_color=SURFACE2, corner_radius=10)
+        f.pack(fill="x", pady=3)
+        row = {"frame": f, "enabled": ctk.BooleanVar(value=s.get("enabled", True)),
+               "key": ctk.StringVar(value=str(s.get("key", "1")))}
+        row["num"] = ctk.CTkLabel(f, text="", width=30, font=F(13, "bold"), text_color=GOLD)
+        row["num"].grid(row=0, column=0, padx=4, pady=6)
+        ctk.CTkCheckBox(f, text="", width=50, variable=row["enabled"]).grid(row=0, column=1, padx=4)
+        ctk.CTkOptionMenu(f, values=SLOT_KEYS, variable=row["key"], width=90).grid(row=0, column=2, padx=4)
+        row["cooldown"] = ctk.CTkEntry(f, width=110, border_width=1)
+        row["cooldown"].insert(0, str(s.get("cooldown", 1.0)))
+        row["cooldown"].grid(row=0, column=3, padx=4)
+        row["cast"] = ctk.CTkEntry(f, width=100, border_width=1)
+        row["cast"].insert(0, str(s.get("cast_time", 1.0)))
+        row["cast"].grid(row=0, column=4, padx=4)
+        ctk.CTkButton(f, text="✕", width=32, height=28, fg_color="transparent", hover_color="#5a2a3a",
+                      text_color=RED, command=lambda: self._remove_skill_row(row)).grid(row=0, column=5, padx=4)
+        self.skill_rows.append(row)
+        self._renumber_skills()
+
+    def _remove_skill_row(self, row):
+        row["frame"].destroy()
+        self.skill_rows.remove(row)
+        self._renumber_skills()
+
+    def _renumber_skills(self):
+        for i, r in enumerate(self.skill_rows, 1):
+            r["num"].configure(text=str(i))
+
+    def _build_potion_tab(self, tab):
+        self.pot = {}
+        for kind, title, color in (("hp", "Potion HP", RED), ("mp", "Potion MP", BLUE)):
+            p = (self.cfg.get("potions") or {}).get(kind) or {}
+            box = ctk.CTkFrame(tab, fg_color=SURFACE2, corner_radius=12, border_width=1)
+            box.pack(fill="x", pady=6)
+            w = {"enabled": ctk.BooleanVar(value=p.get("enabled", True)),
+                 "key": ctk.StringVar(value=str(p.get("key", "C+9" if kind == "hp" else "C+0"))),
+                 "threshold": ctk.DoubleVar(value=round(p.get("threshold", 0.5) * 100))}
+            ctk.CTkSwitch(box, text=title, variable=w["enabled"], progress_color=color,
+                          font=F(15, "bold")).grid(row=0, column=0, columnspan=3, sticky="w", padx=14, pady=(12, 6))
+            ctk.CTkLabel(box, text="Tombol potion", font=F(13)).grid(row=1, column=0, sticky="w", padx=14)
+            ctk.CTkOptionMenu(box, values=SLOT_KEYS, variable=w["key"], width=90).grid(row=1, column=1, sticky="w")
+            lbl = ctk.CTkLabel(box, text="", font=F(15, "bold"), text_color=color, width=48)
+            ctk.CTkLabel(box, text=f"Minum kalau {kind.upper()} di bawah", font=F(13)).grid(
+                row=2, column=0, sticky="w", padx=14, pady=10)
+            ctk.CTkSlider(box, from_=5, to=95, number_of_steps=18, variable=w["threshold"], progress_color=color,
+                          button_hover_color=color,
+                          command=lambda v, l=lbl: l.configure(text=f"{int(v)}%")).grid(row=2, column=1, sticky="ew")
+            lbl.configure(text=f"{int(w['threshold'].get())}%")
+            lbl.grid(row=2, column=2, padx=(10, 14))
+            ctk.CTkLabel(box, text="Jeda antar minum (detik)", font=F(13)).grid(row=3, column=0, sticky="w", padx=14,
+                                                                               pady=(0, 12))
+            w["cooldown"] = ctk.CTkEntry(box, width=90, border_width=1)
+            w["cooldown"].insert(0, str(p.get("cooldown", 1.5)))
+            w["cooldown"].grid(row=3, column=1, sticky="w", pady=(0, 12))
+            box.grid_columnconfigure(0, minsize=200)
+            box.grid_columnconfigure(1, weight=1)
+            self.pot[kind] = w
+        self._hint(tab, "💡 Tips: game juga punya auto-potion bawaan (ikon 50% / 30% di kanan bawah). "
+                        "Pakai angka yang berbeda supaya tidak minum dobel.").pack(anchor="w", pady=8)
+
+    # Pengaturan: a small menu of sections on top, one short page each (no long scrolling)
+    _SECTIONS = ("Berburu", "Area", "Hindari", "Istirahat", "Akun", "Tampilan")
+
+    def _build_general_tab(self, tab):
+        t = self.cfg["targeting"]
+        self.gen = {}
+        self._sec_var = ctk.StringVar(value=self._SECTIONS[0])
+        pages = {}
+
+        def show(name):
+            for f in pages.values():
+                f.pack_forget()
+            pages[name].pack(fill="both", expand=True)
+        ctk.CTkSegmentedButton(tab, values=list(self._SECTIONS), variable=self._sec_var, command=show,
+                               font=F(12, "bold"), height=28, selected_color=ACCENT,
+                               selected_hover_color=ACCENT_HOVER, unselected_color=SURFACE2,
+                               unselected_hover_color=BORDER, text_color=TEXT).pack(fill="x", padx=2, pady=(2, 8))
+        body = ctk.CTkFrame(tab, fg_color="transparent")
+        body.pack(fill="both", expand=True)
+        for name in self._SECTIONS:
+            if name == "Akun":
+                pages[name] = ctk.CTkScrollableFrame(body, fg_color="transparent")
+            else:
+                pages[name] = ctk.CTkFrame(body, fg_color="transparent")
+
+        # --- Berburu ---
+        pg = pages["Berburu"]
+        self._row(pg, "Tombol pilih monster", "target_key", t.get("target_key", "tab"))
+        self._row(pg, "Lepas target setelah (detik)", "max_time_per_target", t.get("max_time_per_target", 25))
+        self._row(pg, "Jalan-jalan setelah gagal cari (kali)", "roam_after_failures", t.get("roam_after_failures", 3))
+        self._row(pg, "Jarak jalan-jalan (pixel)", "roam_radius", t.get("roam_radius", 250))
+        self._row(pg, "Jeda antar skill / buff (detik)", "action_gap",
+                  (self.cfg.get("timing") or {}).get("action_gap", 0.3))
+        self.anti_stuck = ctk.BooleanVar(value=t.get("anti_stuck", True))
+        self._switch(pg, "Anti-nyangkut (ganti target / arah kalau macet)", self.anti_stuck)
+        self._row(pg, "Ganti target kalau HP monster tetap (detik)", "stuck_seconds", t.get("stuck_seconds", 10))
+        dc = self.cfg.get("death") or {}
+        legacy = "stop" if self.cfg.get("safety", {}).get("stop_on_death", True) else "here"
+        drow = ctk.CTkFrame(pg, fg_color="transparent")
+        drow.pack(fill="x", padx=6, pady=(8, 2))
+        ctk.CTkLabel(drow, text="Kalau mati", font=F(12)).pack(side="left")
+        self.death_var = ctk.StringVar(value=next(k for k, v in DEATH_ACTIONS.items()
+                                                  if v == dc.get("action", legacy)))
+        ctk.CTkSegmentedButton(drow, values=list(DEATH_ACTIONS), variable=self.death_var, font=F(11, "bold"),
+                               height=26).pack(side="right")
+        self._note(pg, "Safe zone: bangkit di safe zone, duduk sampai penuh, lalu jalan balik ke tempat mati.")
+
+        # --- Area ---
+        pg = pages["Area"]
+        ac = self.cfg.get("hunt_area") or {}
+        self.area_on = ctk.BooleanVar(value=ac.get("enabled", True))
+        self._switch(pg, "Berburu di sekitar titik awal saja", self.area_on)
+        self._row(pg, "Batas terseret dari titik (koordinat)", "area_radius", ac.get("radius", 30))
+        home_row = ctk.CTkFrame(pg, fg_color=SURFACE2, corner_radius=8)
+        home_row.pack(fill="x", padx=6, pady=(8, 4))
+        self.home_lbl = ctk.CTkLabel(home_row, text="Titik berburu: belum dicatat", font=F(12, "bold"),
+                                     text_color=GOLD)
+        self.home_lbl.pack(side="left", padx=10, pady=6)
+        ctk.CTkButton(home_row, text="📍 Tandai di sini", height=26, width=120, corner_radius=8, font=F(11, "bold"),
+                      fg_color=SURFACE, hover_color=ACCENT, border_width=1, border_color=BORDER,
+                      command=lambda: self.worker.send("mark_home")).pack(side="right", padx=6)
+        self._note(pg, "Titik dicatat saat Mulai. Pulang lewat world map (W): game sendiri yang cari jalan, "
+                       "tepat ke titik. Di dalam batas monster didahulukan; keluar batas: pulang dulu, hanya lawan "
+                       "yang menyerang.")
+
+        # --- Hindari ---
+        self._build_avoid(pages["Hindari"])
+
+        # --- Istirahat ---
+        pg = pages["Istirahat"]
+        rc = self.cfg.get("rest") or {}
+        self.rest_on = ctk.BooleanVar(value=rc.get("enabled", True))
+        self._switch(pg, "Duduk sampai MP penuh kalau MP & potion habis", self.rest_on)
+        self._row(pg, "Tombol duduk / berdiri", "sit_key", rc.get("sit_key", "C+8"))
+        self._row(pg, "Mulai istirahat kalau MP di bawah (%)", "rest_below", round(rc.get("below", 0.15) * 100))
+        self._row(pg, "Berdiri lagi kalau MP sudah (%)", "rest_until", round(rc.get("until", 0.95) * 100))
+        self._row(pg, "Jarak cari tempat aman (langkah)", "rest_walk_steps", rc.get("walk_steps", 2))
+        self._note(pg, "Diserang saat MP habis: tetap pukul (serangan biasa), istirahat setelah aman 8 detik.")
+
+        # --- Akun ---
+        self._build_accounts(pages["Akun"])
+
+        # --- Tampilan ---
+        pg = pages["Tampilan"]
+        self.mode_var = ctk.StringVar(value=next(k for k, v in MODES.items() if v == self.cfg.get("mode", "browser")))
+        ctk.CTkLabel(pg, text="Cara buka game", font=F(12)).pack(anchor="w", padx=6, pady=(2, 4))
+        ctk.CTkSegmentedButton(pg, values=list(MODES), variable=self.mode_var, font=F(12, "bold"), height=28,
+                               command=lambda _: self._update_mode_info()).pack(fill="x", padx=6)
+        self.mode_info = ctk.CTkLabel(pg, text="", wraplength=400, justify="left", font=F(11))
+        self.mode_info.pack(anchor="w", padx=8, pady=(6, 4))
+        self.combined_var = ctk.BooleanVar(value=(self.cfg.get("ui") or {}).get("combined", True))
+        self._switch(pg, "Game tampil di dalam aplikasi (1 jendela)", self.combined_var)
+        self._row(pg, "Tutup aplikasi kalau tidak berburu (menit, 0 = mati)", "auto_close_minutes",
+                  (self.cfg.get("ui") or {}).get("auto_close_minutes", 15))
+        self._note(pg, "Ganti mode / tampilan: Simpan, tutup aplikasi, lalu buka lagi. Tutup otomatis: tidak ada "
+                       "kill/EXP (mati, putus koneksi, macet) dan jendela ini tidak disentuh (mouse/klik/keyboard).")
+        self._update_mode_info()
+        show(self._SECTIONS[0])
+
+    # ----- monsters to avoid (saved per profile, used from the next Tab on) -----
+    def _build_avoid(self, pg):
+        top = ctk.CTkFrame(pg, fg_color="transparent")
+        top.pack(fill="x", padx=4, pady=(0, 4))
+        ctk.CTkButton(top, text="＋ Tambah monster yang sedang ditarget", height=28, corner_radius=8,
+                      font=F(11, "bold"), command=lambda: self.worker.send("avoid_add")).pack(side="left")
+        ctk.CTkButton(top, text="Hapus semua", height=28, width=96, corner_radius=8, font=F(11, "bold"),
+                      fg_color=SURFACE2, hover_color="#5a2a3a", border_width=1, border_color=BORDER,
+                      text_color=RED, command=self._avoid_clear).pack(side="right")
+        self.avoid_count = ctk.CTkLabel(pg, text="", anchor="w", font=F(11), text_color=MUTED)
+        self.avoid_count.pack(fill="x", padx=8)
+        self.avoid_frame = ctk.CTkScrollableFrame(pg, fg_color="transparent", height=150)
+        self.avoid_frame.pack(fill="both", expand=True, padx=2)
+        self._note(pg, "Monster yang macet otomatis masuk sini dan langsung dilewati saat Tab (juga setelah "
+                       "aplikasi dibuka lagi). Tambah manual: klik / Tab monsternya di game, lalu tekan tombol di "
+                       "atas. Dikenali dari gambar nama + level-nya (kiri), di semua map.")
+        self._avoid_ver = None
+        self._avoid_imgs = []
+        self._avoid_redraw()
+
+    def _avoid_redraw(self):
+        self._avoid_ver = avoid.store.version
+        for c in self.avoid_frame.winfo_children():
+            c.destroy()
+        self._avoid_imgs = []
+        items = avoid.store.snapshot()
+        self.avoid_count.configure(text=f"{len(items)} monster dihindari (profil ini)" if items else
+                                   "Belum ada monster yang dihindari.")
+        for e in reversed(items):                       # newest on top
+            row = ctk.CTkFrame(self.avoid_frame, fg_color=SURFACE2, corner_radius=8)
+            row.pack(fill="x", pady=2)
+            img = e["img"]
+            ci = ctk.CTkImage(Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)),
+                              size=(img.shape[1], img.shape[0]))
+            self._avoid_imgs.append(ci)
+            ctk.CTkLabel(row, text="", image=ci).grid(row=0, column=0, rowspan=2, padx=(6, 8), pady=4, sticky="w")
+            info = "  ·  ".join((e["map"] or "map belum terbaca", e["added"],
+                                 "manual" if e["source"] == "manual" else "otomatis (macet)"))
+            ctk.CTkLabel(row, text=info, font=F(11), text_color=MUTED, anchor="w").grid(
+                row=0, column=1, rowspan=2, sticky="w")
+            ctk.CTkButton(row, text="✕", width=30, height=26, fg_color="transparent", hover_color="#5a2a3a",
+                          text_color=RED, command=lambda eid=e["id"]: self._avoid_remove(eid)).grid(
+                row=0, column=2, rowspan=2, padx=6)
+            row.grid_columnconfigure(1, weight=1)
+
+    def _avoid_remove(self, eid):
+        avoid.store.remove(eid)
+        self._avoid_redraw()
+
+    def _avoid_clear(self):
+        if avoid.store.snapshot_count() and messagebox.askyesno(
+                "Luna Hunting Bot", "Hapus semua monster dari daftar hindari profil ini?", parent=self):
+            avoid.store.clear()
+            self._avoid_redraw()
+
+    def _row(self, parent, label, key, val):
+        """One setting: label on the left, a small box on the right."""
+        f = ctk.CTkFrame(parent, fg_color="transparent")
+        f.pack(fill="x", padx=6, pady=2)
+        ctk.CTkLabel(f, text=label, anchor="w", font=F(12)).pack(side="left")
+        e = ctk.CTkEntry(f, width=78, height=26, border_width=1, justify="center")
+        e.insert(0, str(val))
+        e.pack(side="right")
+        self.gen[key] = e
+
+    def _switch(self, parent, text, var):
+        ctk.CTkSwitch(parent, text=text, variable=var, font=F(12), switch_width=34, switch_height=18).pack(
+            anchor="w", padx=6, pady=(4, 4))
+
+    def _note(self, parent, text):
+        ctk.CTkLabel(parent, text=text, wraplength=self._wrap - 30, justify="left", font=F(11),
+                     text_color=MUTED).pack(anchor="w", padx=6, pady=(6, 2))
+
+    # ----- accounts (auto login) -----
+    _ACC_COLS = (("#", 18), ("USERNAME", 100), ("PASSWORD", 78), ("SERVER", 62), ("KAR.", 44), ("CH.", 44), ("", 24))
+
+    def _build_accounts(self, parent):
+        data = accounts.load()
+        box = ctk.CTkFrame(parent, corner_radius=10, border_width=1)
+        box.pack(fill="x", padx=4, pady=(4, 10))
+        ctk.CTkLabel(box, text="AKUN  ·  LOGIN OTOMATIS", font=F(10, "bold"), text_color=GOLD).pack(
+            anchor="w", padx=10, pady=(8, 0))
+        self.auto_login_var = ctk.BooleanVar(value=data["auto_login"])
+        ctk.CTkSwitch(box, text="Saat Buka Game: login, pilih server, karakter & channel sendiri",
+                      variable=self.auto_login_var, font=F(12)).pack(anchor="w", padx=10, pady=(6, 2))
+        self._hint(box, "Kuning = akun jendela ini.  KAR. = karakter ke- dari kiri.  CH. 3 = War Zone.  "
+                        "Password terenkripsi.").pack(anchor="w", padx=10, pady=(0, 6))
+        box.winfo_children()[-1].configure(wraplength=self._wrap - 60, font=F(11))
+        head = ctk.CTkFrame(box, fg_color="transparent")
+        head.pack(fill="x", padx=8)
+        for i, (t, w) in enumerate(self._ACC_COLS):
+            ctk.CTkLabel(head, text=t, width=w, font=F(9, "bold"), text_color=MUTED).grid(row=0, column=i, padx=2)
+        self.acc_box = ctk.CTkFrame(box, fg_color="transparent")
+        self.acc_box.pack(fill="x", padx=8)
+        self.acc_rows = []
+        for a in data["accounts"]:
+            self._add_account_row(a)
+        if not self.acc_rows:
+            self._add_account_row(None)
+        btns = ctk.CTkFrame(box, fg_color="transparent")
+        btns.pack(fill="x", padx=10, pady=(6, 10))
+        small = dict(height=30, corner_radius=8, font=F(12, "bold"), fg_color=SURFACE2, hover_color=ACCENT,
+                     border_width=1, border_color=BORDER)
+        ctk.CTkButton(btns, text="+  Tambah akun", command=lambda: self._add_account_row(None), **small).pack(
+            side="left")
+        ctk.CTkButton(btns, text="Login sekarang", command=self._login_now, **small).pack(side="right")
+
+    def _add_account_row(self, a):
+        a = a or {"username": "", "password": "", "server": 1, "character": 1, "channel": 1}
+        row = ctk.CTkFrame(self.acc_box, fg_color="transparent")
+        row.pack(fill="x", pady=2)
+        widths = [w for _, w in self._ACC_COLS]
+        num = ctk.CTkLabel(row, text="", width=widths[0], font=F(13, "bold"))
+        num.grid(row=0, column=0, padx=2)
+        user = ctk.CTkEntry(row, width=widths[1], height=28, border_width=1, placeholder_text="username")
+        user.insert(0, a["username"])
+        user.grid(row=0, column=1, padx=2)
+        pw = ctk.CTkEntry(row, width=widths[2], height=28, border_width=1, show="•", placeholder_text="password")
+        pw.insert(0, a["password"])
+        pw.grid(row=0, column=2, padx=2)
+        opt = dict(height=28, font=F(12, "bold"), dynamic_resizing=False)
+        server = ctk.CTkOptionMenu(row, width=widths[3], values=["1 SG", "2 ID", "3 TH"], **opt)
+        server.set(["1 SG", "2 ID", "3 TH"][a["server"] - 1])
+        server.grid(row=0, column=3, padx=2)
+        char = ctk.CTkOptionMenu(row, width=widths[4], values=[str(i) for i in range(1, 6)], **opt)
+        char.set(str(a["character"]))
+        char.grid(row=0, column=4, padx=2)
+        chan = ctk.CTkOptionMenu(row, width=widths[5], values=["1", "2", "3"], **opt)
+        chan.set(str(a["channel"]))
+        chan.grid(row=0, column=5, padx=2)
+        r = {"frame": row, "num": num, "user": user, "pw": pw, "server": server, "char": char, "chan": chan}
+        ctk.CTkButton(row, text="✕", width=widths[6], height=28, fg_color="transparent", hover_color="#5a2a3a",
+                      command=lambda: self._remove_account_row(r)).grid(row=0, column=6, padx=2)
+        self.acc_rows.append(r)
+        self._number_account_rows()
+
+    def _remove_account_row(self, r):
+        r["frame"].destroy()
+        self.acc_rows.remove(r)
+        self._number_account_rows()
+
+    def _number_account_rows(self):
+        own = (self.worker.account or {}).get("username")
+        for i, r in enumerate(self.acc_rows, start=1):
+            mine = bool(own) and r["user"].get().strip() == own   # the account this window logs in with
+            r["num"].configure(text=str(i), text_color=GOLD if mine else MUTED)
+
+    def _collect_accounts(self):
+        return {"auto_login": self.auto_login_var.get(),
+                "accounts": [{"username": r["user"].get().strip(), "password": r["pw"].get(),
+                              "server": int(r["server"].get()[0]), "character": int(r["char"].get()),
+                              "channel": int(r["chan"].get())} for r in self.acc_rows]}
+
+    def _login_now(self):
+        accounts.save(self._collect_accounts())
+        if self.worker.bot is None:
+            self.open_game()            # opening the game logs in by itself
+        else:
+            self.worker.send("login", True)
+
+    def _update_mode_info(self):
+        mode = MODES[self.mode_var.get()]
+        self.mode_info.configure(text=MODE_INFO[mode], text_color=TEXT if mode == "browser" else AMBER)
+
+    # ================= actions =================
+    def collect_settings(self) -> dict:
+        cfg = copy.deepcopy(self.cfg)
+        cfg["skills"] = [{"enabled": r["enabled"].get(), "key": r["key"].get(),
+                          "cooldown": _num(r["cooldown"].get(), 1.0), "cast_time": _num(r["cast"].get(), 1.0)}
+                         for r in self.skill_rows]
+        for kind, w in self.pot.items():
+            cfg.setdefault("potions", {})[kind] = {
+                "enabled": w["enabled"].get(), "key": w["key"].get(),
+                "threshold": round(w["threshold"].get() / 100, 2), "cooldown": _num(w["cooldown"].get(), 1.5)}
+        cfg["buffs"] = [{"enabled": r["enabled"].get(), "key": r["key"].get(),
+                         "interval": max(10.0, _num(r["interval"].get(), 10) * 60),
+                         "cast_time": _num(r["cast"].get(), 1.5)}
+                        for r in self.buff_rows]
+        cfg["buff_options"] = {"pre_key": self.buff_pre_key.get().strip(),
+                               "pre_delay": min(5.0, max(0.0, _num(self.buff_pre_delay.get(), 0.2)))}
+        t = cfg["targeting"]
+        t["target_key"] = self.gen["target_key"].get().strip() or "tab"
+        for k in ("max_time_per_target", "roam_after_failures", "roam_radius"):
+            t[k] = _num(self.gen[k].get(), t.get(k, 0))
+        t["anti_stuck"] = self.anti_stuck.get()
+        t["stuck_seconds"] = max(3.0, _num(self.gen["stuck_seconds"].get(), 10))
+        cfg.setdefault("timing", {})["action_gap"] = min(3.0, max(0.0, _num(self.gen["action_gap"].get(), 0.3)))
+        ha = cfg.setdefault("hunt_area", {})
+        ha["enabled"] = self.area_on.get()
+        ha["radius"] = min(300.0, max(5.0, _num(self.gen["area_radius"].get(), 30)))
+        cfg["mode"] = MODES[self.mode_var.get()]
+        action = DEATH_ACTIONS[self.death_var.get()]
+        cfg.setdefault("death", {})["action"] = action
+        cfg.setdefault("safety", {})["stop_on_death"] = action == "stop"
+        cfg.setdefault("ui", {})["combined"] = self.combined_var.get()
+        cfg["ui"]["auto_close_minutes"] = max(0.0, _num(self.gen["auto_close_minutes"].get(), 15))
+        rc = cfg.setdefault("rest", {})
+        rc["enabled"] = self.rest_on.get()
+        rc["sit_key"] = self.gen["sit_key"].get().strip()
+        rc["below"] = min(0.9, max(0.01, _num(self.gen["rest_below"].get(), 15) / 100))
+        rc["until"] = min(1.0, max(rc["below"] + 0.05, _num(self.gen["rest_until"].get(), 95) / 100))
+        rc["walk_steps"] = int(min(6, max(1, _num(self.gen["rest_walk_steps"].get(), 2))))
+        return cfg
+
+    def save_settings(self, quiet=False):
+        new = self.collect_settings()
+        # keep calibration done by the worker since the app started
+        new["calibration"] = self.worker.cfg.get("calibration", new.get("calibration"))
+        mode_changed = (new["mode"] != self.cfg.get("mode") or
+                        (new.get("ui") or {}).get("combined", True) != (self.cfg.get("ui") or {}).get("combined", True))
+        self.cfg = new
+        config.save(new)
+        accounts.save(self._collect_accounts())
+        self.worker.send("apply_config", copy.deepcopy(new), quiet)
+        if mode_changed:
+            logging.getLogger("lunabot").info("Mode/tampilan diganti. Tutup & buka lagi aplikasi supaya berlaku.")
+            messagebox.showinfo("Luna Hunting Bot", "Mode / tampilan diganti.\n\n"
+                                "Tutup lalu buka lagi aplikasi supaya berlaku.", parent=self)
+        self.btn_save.configure(text="✔  Tersimpan", fg_color=GREEN, hover_color=GREEN_HOVER)
+        self.after(1500, lambda: self.btn_save.configure(text="💾  Simpan Pengaturan", fg_color=ACCENT,
+                                                         hover_color=ACCENT_HOVER))
+
+    def start(self):
+        self.save_settings(quiet=True)
+        minutes = _num(self.duration.get(), 0)
+        self.worker.send("start", minutes * 60)
+
+    def toggle_run(self):
+        if self.worker.autologin:
+            self.worker.send("cancel_login")
+        elif self.worker.running:
+            self.worker.send("pause")
+        else:
+            self.start()
+
+    def _watch_game_keyboard(self, io):
+        """The embedded game never sees its window lose focus, so a Ctrl/Alt let go outside it (Alt+Tab,
+        clicking this panel) stayed held in the game and the keyboard seemed dead. When the keyboard leaves
+        the game, tell it every key is up."""
+        if io is None:
+            self._game_kb = False
+            return
+        from lunabot import embed
+        now = embed.has_focus(io.hwnd)
+        if getattr(self, "_game_kb", False) and not now:
+            self.worker.send("release_keys")
+        self._game_kb = now
+
+    def toggle_game(self):
+        """Show / hide the game picture (privacy). The game and the bot keep running underneath."""
+        self.game_hidden = not self.game_hidden
+        self._apply_cover()
+        saved = config.load()
+        saved.setdefault("ui", {})["hide_game"] = self.game_hidden     # remembered for the next start
+        config.save(saved)
+        self.cfg.setdefault("ui", {})["hide_game"] = self.game_hidden
+
+    def _apply_cover(self):
+        if self.game_hidden:
+            self.cover.place(x=0, y=0, relwidth=1, relheight=1)
+            self._raise_cover()
+        else:
+            self.cover.place_forget()
+
+    def _raise_cover(self):
+        """Chrome is a native child window of the same frame: put the cover above it (Windows z-order)."""
+        if self.game_hidden and self.cover.winfo_ismapped():
+            import ctypes
+            ctypes.windll.user32.SetWindowPos(self.cover.winfo_id(), 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+
+    _TOASTS = {   # bot on / off -> (text, background, frame)
+        True: ("●  BOT AKTIF", "#178a4a", "#5ee39a"),
+        False: ("❚❚  BOT PAUSE", "#b8650f", "#f6c94e"),
+    }
+
+    def _update_badge(self, w, shown):
+        """When the bot starts or pauses, a see-through toast pops up over the game for a moment."""
+        state = bool(w.running) if shown else None
+        old, self._badge_state = self._badge_state, state
+        if state is None:
+            self.toast.hide()
+            return
+        if old is None or old == state or self.game_hidden or self.state() == "iconic":
+            return
+        self.show_toast(*self._TOASTS[state])
+
+    def show_toast(self, text, bg, frame, ms=1500):
+        self.toast.show(text, bg, frame, None, None)
+        gx, gy = self.game_host.winfo_rootx(), self.game_host.winfo_rooty()
+        x = gx + self.game_host.winfo_width() // 2 - self.toast.winfo_reqwidth() // 2
+        y = gy + self.game_host.winfo_height() // 3
+        self.toast.show(text, bg, frame, x, y, alpha=0.75)
+        if self._toast_job:
+            self.after_cancel(self._toast_job)
+        self._toast_job = self.after(ms, lambda: self.toast.fade_out(self.after))
+
+    def toggle_window(self):
+        if self.combined:
+            self.toggle_game()
+            return
+        self._hidden = not self._hidden
+        self.worker.send("window", "minimized" if self._hidden else "normal")
+
+    def _append_log(self, level, text):
+        if level >= logging.ERROR:
+            tag = "error"
+        elif level >= logging.WARNING:
+            tag = "warn"
+        elif "kill" in text.lower():
+            tag = "kill"
+        elif any(w in text for w in ("berhasil", "mulai berburu", "Game dibuka", "disimpan")):
+            tag = "good"
+        else:
+            tag = None
+        self.log_box.configure(state="normal")
+        self.log_box.insert("end", text + "\n", tag)
+        self.log_box.see("end")
+        self.log_box.configure(state="disabled")
+
+    def refresh(self):
+        w = self.worker
+        if getattr(self, "_avoid_ver", None) is not None and self._avoid_ver != avoid.store.version:
+            self._avoid_redraw()                        # the bot added a stuck monster
+        while not self.log_q.empty():
+            self._append_log(*self.log_q.get())
+
+        self.status_lbl.configure(text=w.status)
+        if w.alert:
+            msg, w.alert = w.alert, None
+            messagebox.showwarning("Luna Hunting Bot", msg, parent=self)
+        self.status_dot.configure(text_color=STATUS_COLORS.get(w.status, MUTED))
+
+        bot = w.bot
+        stats = bot.stats if bot else {}
+        in_map = bool(bot and (w.running or stats.get("in_game")))
+        shown = (lambda k: stats.get(k) if in_map else None)   # login screens have no HP/MP bars to read
+        for bar, lbl, v, pots in ((self.hp_bar, self.hp_lbl, shown("hp"), stats.get("potion_hp")),
+                                  (self.mp_bar, self.mp_lbl, shown("mp"), stats.get("potion_mp")),
+                                  (self.exp_bar, self.exp_lbl, shown("exp"), None)):
+            bar.set(v or 0)
+            text = "-" if v is None else (f"{v * 100:.1f}%" if bar is self.exp_bar else f"{v * 100:.0f}%")
+            if pots:
+                text += f"  ·  {pots}✚"           # potions drunk by the bot this session
+            lbl.configure(text=text)
+        kills = stats.get("kills")
+        el = int(time.time() - w.started_at) if w.started_at else 0
+        self.stat_lbls["kills"].configure(text="-" if kills is None else str(kills))
+        self.stat_lbls["kph"].configure(text=f"{kills * 3600 / el:.0f}" if kills and el >= 60 else "-")
+        rate = bot.exp.rate_per_hour() if bot and w.running else None
+        eta = bot.exp.eta_seconds() if bot and w.running else None
+        self.stat_lbls["xph"].configure(text=f"{rate * 100:.1f}%" if rate else "-")
+        self.stat_lbls["eta"].configure(text=_short_duration(eta) if eta else "-")
+        self.stat_lbls["time"].configure(text=f"{el // 3600:02d}:{el % 3600 // 60:02d}:{el % 60:02d}")
+
+        # step guide: done = green check, current = accent, upcoming = muted
+        done = [bot is not None, in_map, bool(bot and bot.calibrated) and in_map, w.running]
+        current = done.index(False) if False in done else None
+        for i, (lbl, name) in enumerate(self.step_lbls):
+            if done[i]:
+                lbl.configure(text=f"✔ {name}", fg_color="#0c4a46", text_color="#5ee39a")
+            elif i == current:
+                lbl.configure(text=f"{i + 1} {name}", fg_color=ACCENT, text_color=TEXT)
+            else:
+                lbl.configure(text=f"{i + 1} {name}", fg_color=SURFACE, text_color=MUTED)
+
+        self._update_buttons(w, bot, stats)
+        home = bot.home["pos"] if bot and bot.home else None
+        home_text = f"Titik berburu: {home[0]}, {home[1]}" if home else "Titik berburu: belum dicatat"
+        if self.home_lbl.cget("text") != home_text:
+            self.home_lbl.configure(text=home_text)
+        if self.combined:
+            self._raise_cover()             # stay above Chrome (it may be (re)embedded after the cover)
+            shown = w.io is not None and getattr(w.io, "embedded", False)
+            self._watch_game_keyboard(w.io if shown else None)
+            if shown and self.game_ph.winfo_ismapped():
+                self.game_ph.place_forget()
+                self._schedule_fit()
+            elif not shown and not self.game_ph.winfo_ismapped():
+                self.game_ph.place(relx=0.5, rely=0.5, anchor="center")
+            self._update_badge(w, shown)
+            self._update_feed(w, shown)
+        if self._check_idle(w, bot, stats):
+            return                          # the app was closed
+
+        self.after(300, self.refresh)
+
+    def _check_idle(self, w, bot, stats):
+        """Close the app when it has been useless for N minutes: no kill (dead, disconnected, stuck in
+        login, paused, ...) and nobody touched this window (no mouse move, click or key)."""
+        minutes = float((self.cfg.get("ui") or {}).get("auto_close_minutes", 15) or 0)
+        now = time.time()
+        try:
+            touched = self._idle.user_active(int(self.wm_frame(), 16))
+        except Exception:
+            touched = False
+        progress = stats.get("kills") if bot and w.running else None
+        moved = progress is not None and self._progress is not None and progress != self._progress
+        self._progress = progress
+        if touched or moved or minutes <= 0:
+            if self._idle_warned:
+                logging.getLogger("lunabot").info("Tutup otomatis dibatalkan (ada aktivitas lagi).")
+            self._active_at, self._idle_warned = now, False
+            return False
+        left = self._active_at + minutes * 60 - now
+        if left <= 60 and not self._idle_warned:
+            self._idle_warned = True
+            msg = (f"Tidak berburu & tidak disentuh {max(0, minutes - 1):.0f} menit -> aplikasi ditutup dalam 1 menit. "
+                   "Gerakkan mouse di jendela ini untuk batal.")
+            logging.getLogger("lunabot").warning(msg)
+            if bot:
+                bot._note("⏻", "Aplikasi ditutup 1 menit lagi (gerakkan mouse = batal)")
+        if left <= 0:
+            logging.getLogger("lunabot").warning("Aplikasi ditutup otomatis: %.0f menit tidak berburu & tidak "
+                                                 "disentuh.", minutes)
+            self.on_close()
+            return True
+        return False
+
+    def _update_feed(self, w, shown):
+        """Chat-like list at the right middle of the game: each key / click of the bot and what it is for,
+        8 lines at most, the oldest goes away when a new one comes. Only while the bot runs."""
+        bot = w.bot
+        # while paused it still shows for a while after something new (saved settings, marked spot, ...)
+        fresh = bool(bot and bot.actions and time.time() - bot.actions[-1][0] < 12)
+        if not (shown and (w.running or fresh) and bot and bot.actions) or self.game_hidden \
+                or self.state() == "iconic":
+            self.feed.hide()
+            return
+        self.feed.set_lines([(_key_name(what), why, n) for _, what, why, n in list(bot.actions)])
+        self.feed.update_idletasks()
+        gx, gy = self.game_host.winfo_rootx(), self.game_host.winfo_rooty()
+        gw, gh = self.game_host.winfo_width(), self.game_host.winfo_height()
+        x = gx + gw - self.feed.winfo_reqwidth() - 14
+        y = gy + gh // 2 - self.feed.winfo_reqheight() // 2
+        self.feed.place_at(x, y)
+
+    def _update_buttons(self, w, bot, stats):
+        """Each button is usable only when what it does makes sense now (game open, in a map, calibrated)."""
+        opened = bot is not None
+        busy = w.status in ("Membuka game...", "Kalibrasi...") or bool(w.autologin)
+        in_map = opened and (w.running or bool(stats.get("in_game")))
+        calibrated = bool(opened and bot.calibrated)
+        embedded = w.io is not None and getattr(w.io, "embedded", False)
+
+        if w.running:
+            main = ("❚❚   PAUSE", True, AMBER, AMBER_HOVER)
+        elif w.autologin:
+            main = ("⏳  LOGIN OTOMATIS...  (klik = batal)", True, ACCENT, ACCENT_HOVER)
+        elif busy:
+            main = (f"⏳   {w.status.upper()}", False, DISABLED, DISABLED)
+        elif not opened:
+            main = ("BUKA GAME DULU", False, DISABLED, DISABLED)
+        elif not in_map:
+            main = ("LOGIN & MASUK KE MAP DULU", False, DISABLED, DISABLED)
+        elif not calibrated:
+            main = ("KLIK KALIBRASI DULU", False, DISABLED, DISABLED)
+        else:
+            main = ("▶   MULAI BERBURU", True, GREEN, GREEN_HOVER)
+        hidden = self.game_hidden if self.combined else self._hidden
+        states = {
+            "main": main,
+            "open": not opened and not busy,
+            # also before the map check sees the map: calibrating says so itself when no HP bar is there,
+            # and a calibrated window counts as "in a map" from its own bars (no dead end)
+            "cal": opened and not w.running and not busy,
+            "vis": (embedded if self.combined else opened, "Tampilkan" if hidden else "Sembunyikan"),
+            "reset": opened,
+        }
+        if states == getattr(self, "_btn_states", None):
+            return                              # nothing changed: no redraw (no flicker)
+        self._btn_states = states
+        text, on, color, hover = main
+        self.btn_main.configure(text=text, state="normal" if on else "disabled", fg_color=color, hover_color=hover)
+        self.btn_open.configure(state="normal" if states["open"] else "disabled")
+        self.btn_cal.configure(state="normal" if states["cal"] else "disabled")
+        vis_on, vis_text = states["vis"]
+        self.btn_vis.configure(text=vis_text, state="normal" if vis_on or hidden else "disabled")
+        self.btn_reset.configure(state="normal" if states["reset"] else "disabled")
+
+    def open_big_preview(self):
+        if self._big and self._big.winfo_exists():
+            self._big.lift()
+            self._big.focus_force()
+            return
+        self._big = BigPreview(self)
+
+    def refresh_preview(self):
+        """Live preview, ~12 fps; only redrawn when the worker has a new frame."""
+        frame = self.worker.preview if self.preview is not None else None
+        if frame is not None and frame is not self._shown_frame:
+            self._shown_frame = frame
+            # fit inside the 16:9 preview box whatever the game's aspect ratio is
+            h, wd = frame.shape[:2]
+            scale = min(PREVIEW_W / wd, PREVIEW_H / h)
+            pw, ph = max(1, int(wd * scale)), max(1, int(h * scale))
+            img = Image.fromarray(cv2.cvtColor(cv2.resize(frame, (pw, ph), interpolation=cv2.INTER_AREA),
+                                               cv2.COLOR_BGR2RGB))
+            self._preview_img = ctk.CTkImage(light_image=img, dark_image=img, size=(pw, ph))
+            self.preview.configure(image=self._preview_img, text="")
+        self.after(80, self.refresh_preview)
+
+    def on_close(self):
+        self.worker.send("quit")
+        self.worker.join(timeout=5)
+        self.destroy()
+
+
+class Overlay(tk.Toplevel):
+    """A borderless see-through popup owned by the app window: it floats over the game, goes away with the
+    app (minimize), never takes the keyboard from the game and is not in the bot's screenshots."""
+
+    def __init__(self, app, alpha=0.8, font_size=12, on_click=None):
+        super().__init__(app)
+        self.withdraw()
+        self.overrideredirect(True)
+        self.transient(app)
+        self.attributes("-alpha", alpha)
+        self.lbl = tk.Label(self, text="", font=(FONT, font_size, "bold"), fg="#ffffff", bd=0,
+                            padx=max(14, font_size), pady=max(5, font_size // 3), highlightthickness=2)
+        self.lbl.pack()
+        if on_click:
+            self.lbl.configure(cursor="hand2")
+            self.lbl.bind("<Button-1>", lambda _: on_click())
+        self._shown = None
+        self.update_idletasks()
+        try:                                    # no activation (keyboard stays in the game), no taskbar button
+            import ctypes
+            hwnd = int(self.wm_frame(), 16)
+            u = ctypes.windll.user32
+            u.GetWindowLongW.restype = ctypes.c_long
+            ex = u.GetWindowLongW(hwnd, -20)
+            u.SetWindowLongW(hwnd, -20, ctypes.c_long(ex | 0x08000000 | 0x00000080))
+        except Exception:
+            pass
+
+    def show(self, text, bg, frame, x, y, alpha=None):
+        if self.lbl.cget("text") != text or self.lbl.cget("bg") != bg:
+            self.lbl.configure(text=text, bg=bg, highlightbackground=frame, highlightcolor=frame)
+            self.update_idletasks()
+        if x is None:
+            return
+        self._fade_gen = getattr(self, "_fade_gen", 0) + 1      # stop a fade still running
+        if alpha is not None:
+            self.attributes("-alpha", alpha)
+            self._alpha = alpha
+        pos = (x, y)
+        if self._shown != pos:
+            self.geometry(f"+{x}+{y}")
+            self._shown = pos
+        if self.state() == "withdrawn":
+            self.deiconify()
+        self.lift()
+
+    def fade_out(self, after, steps=8, ms=35):
+        """Fade away, then hide."""
+        gen = self._fade_gen = getattr(self, "_fade_gen", 0) + 1
+        start = getattr(self, "_alpha", 0.75)
+
+        def tick(i):
+            if gen != self._fade_gen:
+                return                          # shown again meanwhile
+            if i >= steps:
+                self.hide()
+                return
+            self.attributes("-alpha", start * (1 - (i + 1) / steps))
+            after(ms, lambda: tick(i + 1))
+        tick(0)
+
+    def hide(self):
+        if self.state() != "withdrawn":
+            self.withdraw()
+        self._shown = None
+
+
+def _key_name(key):
+    """'C+9' -> 'Ctrl+9', 'tab' -> 'Tab', 'klik' -> 'Klik' (as shown in the action list)."""
+    k = str(key)
+    for short, full in (("C+", "Ctrl+"), ("A+", "Alt+"), ("S+", "Shift+")):
+        if k.upper().startswith(short):
+            k = full + k[2:]
+    parts = k.split("+")
+    return "+".join(p if len(p) <= 1 else p[:1].upper() + p[1:] for p in parts)
+
+
+class ActionFeed(tk.Toplevel):
+    """Chat-like list over the game: yellow text with a thin black outline, no box behind it. Newest line at
+    the bottom, 8 at most (the oldest goes away). Clicks pass through it to the game, it never takes the
+    keyboard and is not in the bot's screenshots (it is a window of the app, not part of the page)."""
+    LINES = 8
+    KEY = "#010203"                             # this colour is see-through (the whole background)
+    W, LINE_H = 420, 19
+    COLORS = ["#ffe14d", "#ffdc45", "#f7d23f", "#efc93a", "#e6c035", "#ddb730", "#d4ae2c", "#cba528"]
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.withdraw()
+        self.overrideredirect(True)
+        self.transient(app)
+        self.configure(bg=self.KEY)
+        self.attributes("-transparentcolor", self.KEY)
+        self.canvas = tk.Canvas(self, width=self.W, height=self.LINES * self.LINE_H + 6, bg=self.KEY,
+                                highlightthickness=0, bd=0)
+        self.canvas.pack()
+        self.font = (FONT, 10, "bold")
+        self._lines = None
+        self._pos = None
+        self._styled = False
+
+    def _style(self):
+        """No activation (keyboard stays in the game), no taskbar button, clicks go through."""
+        try:
+            import ctypes
+            hwnd = int(self.wm_frame(), 16)
+            u = ctypes.windll.user32
+            u.GetWindowLongW.restype = ctypes.c_long
+            ex = u.GetWindowLongW(hwnd, -20)
+            want = 0x08000000 | 0x00000080 | 0x00000020
+            if ex & want != want:
+                u.SetWindowLongW(hwnd, -20, ctypes.c_long(ex | want))
+            self._styled = True
+        except Exception:
+            pass
+
+    def set_lines(self, lines):
+        if lines == self._lines:
+            return
+        self._lines = lines
+        c = self.canvas
+        c.delete("all")
+        lines = lines[-self.LINES:]
+        top = self.LINES - len(lines)             # newest line always at the bottom
+        for i, (key, why, n) in enumerate(lines):
+            age = len(lines) - 1 - i
+            text = f"[{key}]  {why}" + (f"  ×{n}" if n > 1 else "")
+            x, y = self.W - 4, 3 + (top + i) * self.LINE_H + self.LINE_H // 2
+            for dx, dy in ((-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)):
+                c.create_text(x + dx, y + dy, text=text, font=self.font, fill="#000000", anchor="e")
+            c.create_text(x, y, text=text, font=self.font, fill=self.COLORS[min(age, len(self.COLORS) - 1)],
+                          anchor="e")
+
+    def place_at(self, x, y):
+        if self._pos != (x, y):
+            self.geometry(f"+{x}+{y}")
+            self._pos = (x, y)
+        if self.state() == "withdrawn":
+            self.deiconify()
+        self._style()                           # Tk may put its own style back (show / lift)
+        self.lift()
+
+    def hide(self):
+        if self.state() != "withdrawn":
+            self.withdraw()
+        self._pos = None
+
+
+def accounts_in_use_elsewhere():
+    """{username: window number} of the accounts open in the other running windows."""
+    return {u: n for u, n in instance.accounts_in_use().items() if n != instance.SLOT}
+
+
+class AccountPicker(ctk.CTkToplevel):
+    """"Buka Game Lagi": which account the new window logs in with."""
+    _SERVERS = ["1 SG", "2 ID", "3 TH"]
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title("Buka Game Lagi")
+        self.configure(fg_color=BG)
+        self.resizable(False, False)
+        self.transient(app)
+        accs = accounts.load()["accounts"]
+        busy = instance.accounts_in_use()                  # this window's account too
+
+        bar = ctk.CTkFrame(self, fg_color=TITLE, corner_radius=8, border_width=2, border_color=BORDER)
+        bar.pack(fill="x", padx=14, pady=(14, 8))
+        ctk.CTkLabel(bar, text="Buka game di jendela baru — pakai akun mana?", font=F(14, "bold")).pack(
+            padx=14, pady=10)
+        body = ctk.CTkFrame(self, corner_radius=10, border_width=1)
+        body.pack(fill="x", padx=14)
+        free = 0
+        opt = dict(height=32, font=F(12, "bold"), dynamic_resizing=False)
+        for i, a in enumerate(accs, start=1):
+            if not a["username"]:
+                continue
+            where = busy.get(a["username"])
+            if where:
+                text = f"{i}.  {a['username']}   —   sudah dibuka di jendela #{where}"
+            elif not a["password"]:
+                text = f"{i}.  {a['username']}   —   password belum diisi"
+            else:
+                text = f"{i}.  {a['username']}"
+            ok = not where and bool(a["password"])
+            free += ok
+            row = ctk.CTkFrame(body, fg_color="transparent")
+            row.pack(fill="x", padx=10, pady=(8, 0))
+            if ok:      # login choices for this new window only (Pengaturan > Akun stays as it is)
+                sv = ctk.CTkOptionMenu(row, width=78, values=self._SERVERS, **opt)
+                sv.set(self._SERVERS[a["server"] - 1])
+                ch = ctk.CTkOptionMenu(row, width=92, values=[f"Kar. {k}" for k in range(1, 6)], **opt)
+                ch.set(f"Kar. {a['character']}")
+                cn = ctk.CTkOptionMenu(row, width=82, values=[f"Ch. {k}" for k in range(1, 4)], **opt)
+                cn.set(f"Ch. {a['channel']}")
+                for w in (cn, ch, sv):
+                    w.pack(side="right", padx=(6, 0))
+                go = (lambda n=i, sv=sv, ch=ch, cn=cn: self._go(
+                    n, (self._SERVERS.index(sv.get()) + 1, int(ch.get().split()[-1]), int(cn.get().split()[-1]))))
+            else:
+                go = None
+            ctk.CTkButton(row, text=text, anchor="w", height=36, corner_radius=8, font=F(13, "bold"),
+                          fg_color=ACCENT if ok else DISABLED, hover_color=ACCENT_HOVER,
+                          state="normal" if ok else "disabled", command=go).pack(side="left", fill="x", expand=True)
+        if free:
+            ctk.CTkLabel(body, text="Server / karakter / channel di sini hanya untuk jendela baru ini "
+                                    "(data di Pengaturan → Akun tidak berubah).", font=F(11), text_color=MUTED,
+                         wraplength=560, justify="left").pack(anchor="w", padx=12, pady=(6, 0))
+        if not accs:
+            ctk.CTkLabel(body, text="Belum ada akun terdaftar (Pengaturan → Akun).", font=F(12),
+                         text_color=MUTED).pack(padx=10, pady=(10, 0))
+        elif not free:
+            ctk.CTkLabel(body, text="Semua akun terdaftar sudah dibuka.", font=F(12), text_color=MUTED).pack(
+                padx=10, pady=(10, 0))
+        ctk.CTkButton(body, text="Buka game tanpa isi akun  (login manual)", height=36, corner_radius=8,
+                      font=F(13, "bold"), fg_color=SURFACE2, hover_color=BORDER, border_width=1,
+                      border_color=BORDER, command=lambda: self._go(0)).pack(fill="x", padx=10, pady=10)
+        ctk.CTkButton(self, text="Batal", width=100, height=32, corner_radius=8, fg_color="transparent",
+                      hover_color=SURFACE2, border_width=1, border_color=BORDER, command=self.destroy).pack(
+            pady=(8, 14))
+        self.bind("<Escape>", lambda _: self.destroy())
+        self.update_idletasks()
+        w = max(620, self.winfo_reqwidth())
+        x = app.winfo_rootx() + 40
+        y = app.winfo_rooty() + 120
+        self.geometry(f"{w}x{self.winfo_reqheight()}+{x}+{y}")
+        self.after(50, lambda: (self.lift(), self.focus_force(), self.grab_set()))
+
+    def _go(self, n, login=None):
+        self.destroy()
+        self.app.launch_window(n, login)
+
+
+class BigPreview(ctk.CTkToplevel):
+    """Large live view of the game. F11 / double-click = full screen, Esc = leave full screen / close."""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app, self._shown, self._full = app, None, False
+        self.title("Luna Hunting Bot - Preview")
+        self.configure(fg_color="#000000")
+        self.geometry("1280x760")
+        self.minsize(480, 300)
+        ico = config.BUNDLE / "icon.ico"
+        if ico.exists():
+            self.after(250, lambda: self.iconbitmap(str(ico)))
+        self.view = tk.Label(self, bg="#000000", fg=MUTED, text="Preview game belum ada", font=(FONT, 13))
+        self.view.pack(fill="both", expand=True)
+        bar = ctk.CTkFrame(self, fg_color=SURFACE, corner_radius=0, height=36)
+        bar.pack(fill="x", side="bottom")
+        self.info = ctk.CTkLabel(bar, text="", font=F(12), text_color=MUTED)
+        self.info.pack(side="left", padx=12)
+        self.btn_full = ctk.CTkButton(bar, text="⛶  Layar penuh (F11)", width=170, height=28, font=F(12, "bold"),
+                                      fg_color=ACCENT, hover_color=ACCENT_HOVER, command=self.toggle_full)
+        self.btn_full.pack(side="right", padx=8, pady=4)
+        self.bar = bar
+        self.bind("<F11>", lambda _: self.toggle_full())
+        self.bind("<Escape>", lambda _: self.toggle_full() if self._full else self.destroy())
+        self.view.bind("<Double-Button-1>", lambda _: self.toggle_full())
+        self.after(50, self.focus_force)
+        self.tick()
+
+    def toggle_full(self):
+        self._full = not self._full
+        self.attributes("-fullscreen", self._full)
+        if self._full:
+            self.bar.pack_forget()
+        else:
+            self.bar.pack(fill="x", side="bottom")
+        self._shown = None                                  # redraw at the new size
+
+    def tick(self):
+        if not self.winfo_exists():
+            return
+        w = self.app.worker
+        frame = w.preview
+        vw, vh = self.view.winfo_width(), self.view.winfo_height()
+        if frame is not None and vw > 10 and vh > 10 and (frame is not self._shown or (vw, vh) != self._size):
+            self._shown, self._size = frame, (vw, vh)
+            h, wd = frame.shape[:2]
+            scale = min(vw / wd, vh / h)
+            pw, ph = max(1, int(wd * scale)), max(1, int(h * scale))
+            interp = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
+            img = Image.fromarray(cv2.cvtColor(cv2.resize(frame, (pw, ph), interpolation=interp), cv2.COLOR_BGR2RGB))
+            self._img = ImageTk.PhotoImage(img)
+            self.view.configure(image=self._img, text="")
+        self.info.configure(text=f"{w.status}   ·   Esc = tutup   ·   F11 / double-click = layar penuh")
+        self.after(60, self.tick)
+
+    _size = (0, 0)
+
+
+def _short_duration(sec):
+    """5400 -> '1j 30m', 600 -> '10m', > 4 days -> '>99j'."""
+    m = int(sec // 60)
+    if m >= 99 * 60:
+        return ">99j"
+    return f"{m // 60}j {m % 60:02d}m" if m >= 60 else f"{max(1, m)}m"
+
+
+def _num(s, default):
+    try:
+        return float(str(s).replace(",", "."))
+    except ValueError:
+        return default
+
+
+if __name__ == "__main__":
+    set_dpi_aware()
+    App().mainloop()

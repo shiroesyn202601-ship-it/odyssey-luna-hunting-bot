@@ -1,0 +1,45 @@
+mode: browser
+browser:
+  url: https://play.odysseyluna.com/?gate=wss://play.odysseyluna.com
+  profile_dir: browser-profile
+  channel: chrome
+  viewport: [1600, 900]
+window: {title_contains: Odyssey Luna - Google Chrome}
+calibration: {browser: null, window: null}
+potions:
+  hp: {enabled: true, key: C+9, threshold: 0.5, cooldown: 1.5}
+  mp: {enabled: true, key: C+0, threshold: 0.3, cooldown: 1.5}
+skills:
+- {enabled: true, key: '2', cooldown: 10.0, cast_time: 1.0}
+- {enabled: true, key: '1', cooldown: 1.2, cast_time: 1.0}
+buffs: []   # contoh: - {enabled: true, key: '5', interval: 600, cast_time: 1.5}  (interval dalam detik)
+hunt_area: {enabled: true, radius: 30}   # berburu di sekitar titik saat Mulai pertama kali; balik ke sana kalau monster habis
+buff_options: {pre_key: F1, pre_delay: 0.2}   # tekan F1 (pilih diri sendiri) dulu, jeda 0.2 dtk, baru tombol buff
+targeting:
+  mode: key
+  target_key: tab
+  clear_target_key: esc
+  monster_colors:
+  - - [85, 60, 180]
+    - [105, 200, 255]
+  monster_blob: {min_area: 250, max_area: 6000, min_size: 20, max_size: 120}
+  max_time_per_target: 25.0
+  roam_after_failures: 3.0
+  roam_radius: 250.0
+  anti_stuck: true          # ganti target kalau HP monster tidak berkurang, cek karakter benar-benar bergerak
+  stuck_seconds: 10.0
+  stuck_scene_diff: 4.0     # perubahan layar minimal (0-255) supaya dianggap bergerak
+  exclude_regions: []
+timing: {tick: 0.15, humanize: 0.08}
+safety: {stop_on_death: true}
+death:
+  action: here              # here = bangkit di tempat | safe = safe zone, duduk, jalan balik | stop = berhenti
+  return_tolerance: 4       # jarak (koordinat map) dianggap sudah sampai di tempat mati
+  nav_max_minutes: 6.0
+rest:                       # MP & potion MP habis -> cari tempat aman dekat spot, duduk sampai MP penuh
+  enabled: true
+  sit_key: C+8              # tombol duduk/berdiri di game (Ctrl+8)
+  below: 0.15               # mulai istirahat kalau MP di bawah ini
+  until: 0.95               # berdiri lagi kalau MP sudah segini
+  walk_steps: 2             # jauh jalan dari spot (x jarak jalan-jalan)
+  max_minutes: 5.0
