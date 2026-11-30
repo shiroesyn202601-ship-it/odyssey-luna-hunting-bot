@@ -5,7 +5,7 @@
 #define AppName "Luna Hunting Bot"
 #define AppExe "LunaHuntingBot.exe"
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.1.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "build\installer-dist\LunaHuntingBot"

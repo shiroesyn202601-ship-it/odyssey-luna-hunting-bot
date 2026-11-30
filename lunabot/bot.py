@@ -9,7 +9,7 @@ import time
 import cv2
 import numpy as np
 
-from . import avoid, textread, vision
+from . import avoid, captcha, textread, vision
 from .tracker import ExpTracker
 
 log = logging.getLogger("lunabot")
@@ -117,6 +117,10 @@ class HuntingBot:
         self.coord_search_at = 0.0
         # (screen offset, map delta) pairs -> learns click direction; kept across saves (same camera)
         self.nav_samples = getattr(self, "nav_samples", [])
+        if getattr(self, "captcha", None):
+            self.captcha.configure(cfg)
+        else:
+            self.captcha = captcha.Solver(self)
         self.reset_fight()
 
     def reset_fight(self):
@@ -1279,6 +1283,8 @@ class HuntingBot:
         self.need_focus = False
 
         frame = self.grab()
+        if self.captcha.check(frame):           # "Verify Captcha" window open: answer it first
+            return True
         hp, mp = self.read_bars(frame)
         self.stats.update(hp=hp, mp=mp)
         self.read_exp(frame)

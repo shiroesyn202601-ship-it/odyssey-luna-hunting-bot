@@ -13,7 +13,7 @@ import tkinter as tk
 
 from PIL import Image, ImageTk
 
-from lunabot import accounts, avoid, config, instance
+from lunabot import accounts, avoid, captcha, config, instance
 from lunabot.screen import set_dpi_aware
 from lunabot.idle_watch import IdleWatch
 from lunabot.worker import BotWorker
@@ -636,7 +636,7 @@ class App(ctk.CTk):
                         "Pakai angka yang berbeda supaya tidak minum dobel.").pack(anchor="w", pady=8)
 
     # Pengaturan: a small menu of sections on top, one short page each (no long scrolling)
-    _SECTIONS = ("Berburu", "Area", "Hindari", "Istirahat", "Akun", "Tampilan")
+    _SECTIONS = ("Berburu", "Area", "Hindari", "Istirahat", "Captcha", "Akun", "Tampilan")
 
     def _build_general_tab(self, tab):
         t = self.cfg["targeting"]
@@ -714,6 +714,9 @@ class App(ctk.CTk):
         self._row(pg, "Jarak cari tempat aman (langkah)", "rest_walk_steps", rc.get("walk_steps", 2))
         self._note(pg, "Diserang saat MP habis: tetap pukul (serangan biasa), istirahat setelah aman 8 detik.")
 
+        # --- Captcha ---
+        self._build_captcha(pages["Captcha"])
+
         # --- Akun ---
         self._build_accounts(pages["Akun"])
 
@@ -733,6 +736,15 @@ class App(ctk.CTk):
                        "kill/EXP (mati, putus koneksi, macet) dan jendela ini tidak disentuh (mouse/klik/keyboard).")
         self._update_mode_info()
         show(self._SECTIONS[0])
+
+    # ----- captcha ("Verify Captcha" window, read by Windows OCR) -----
+    def _build_captcha(self, pg):
+        cc = {**captcha.DEFAULTS, **(self.cfg.get("captcha") or {})}
+        self.captcha_on = ctk.BooleanVar(value=cc.get("enabled", True))
+        self._switch(pg, "Jawab captcha otomatis", self.captcha_on)
+        self._row(pg, "Maks. coba per captcha (kali)", "captcha_max_tries", cc.get("max_tries", 3))
+        self._note(pg, "Kalau jendela \"Verify Captcha\" muncul, bot membaca angkanya dengan OCR bawaan Windows "
+                       "(tanpa internet), mengetik jawabannya, lalu klik OK. Gagal terus: isi manual.")
 
     # ----- monsters to avoid (saved per profile, used from the next Tab on) -----
     def _build_avoid(self, pg):
@@ -936,6 +948,11 @@ class App(ctk.CTk):
         rc["below"] = min(0.9, max(0.01, _num(self.gen["rest_below"].get(), 15) / 100))
         rc["until"] = min(1.0, max(rc["below"] + 0.05, _num(self.gen["rest_until"].get(), 95) / 100))
         rc["walk_steps"] = int(min(6, max(1, _num(self.gen["rest_walk_steps"].get(), 2))))
+        cc = cfg.setdefault("captcha", {})
+        cc["enabled"] = self.captcha_on.get()
+        for old in ("api_key", "model", "method"):     # left from the Gemini version
+            cc.pop(old, None)
+        cc["max_tries"] = int(min(10, max(1, _num(self.gen["captcha_max_tries"].get(), 3))))
         return cfg
 
     def save_settings(self, quiet=False):
