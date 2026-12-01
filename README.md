@@ -29,6 +29,11 @@ Bot hunting untuk Odyssey Luna (https://play.odysseyluna.com/) dengan tampilan a
     tebakan contoh angka, tebakan OCR, kode diketik, hasil. Sheet Ringkasan: akurasi per akun.
   - Developer: captcha yang pernah salah → salin gambarnya ke `tests/captcha/<jawaban-benar>.png`, lalu
     `python tests/test_captcha.py --seed` (contoh angka bawaan) dan `python tests/test_captcha.py` (uji).
+- **Putar kamera acak**: sesekali bot menahan klik kanan di tanah kosong kanan bawah lalu menggeser mouse;
+  jeda (20-90 dtk), arah, dan lama geser (0,6-3 dtk) acak, bisa diatur di Pengaturan → Area. Mouse Anda bergerak di
+  atas game → putar kamera dijeda sampai mouse diam 1 menit (hitung mundur di pil status kecil di atas daftar aksi).
+- **Daftar aksi di atas game**: warna per jenis aksi, baris baru meluncur naik; hanya tampil di atas jendela bot-nya.
+- Monster yang sedang diserang dihabisi dulu; balik ke titik berburu baru setelah 4 detik tanpa monster.
 - Berhenti otomatis setelah sekian menit.
 
 ## Versi .exe
@@ -47,7 +52,7 @@ build-installer.bat 1.0.1
 ```
 - Hasilnya `installer/LunaHuntingBot-Setup-<versi>.exe`. Bagikan file ini saja.
 - **Naikkan nomor versi setiap rilis.** Pakai format `MAJOR.MINOR.PATCH`: perbaikan bug = PATCH, fitur baru = MINOR.
-  Rilis terakhir: **1.2.0** (2026-12-01): captcha tanpa AI yang belajar sendiri + catatan Excel + notifikasi; perbaikan daftar hindari, log kill, lawan penyerang dulu sebelum balik.
+  Rilis terakhir: **1.3.0** (2026-12-01): putar kamera acak (jeda saat mouse dipakai) + pil status; daftar aksi berwarna & menempel di jendela bot; monster yang diserang dihabisi dulu sebelum balik ke titik.
 - Skrip ini build PyInstaller ke `build/installer-dist/` (terpisah dari `dist/`, jadi data Anda di `dist/` aman
   dan tidak perlu backup). Setelah itu Inno Setup mengompilasi [installer.iss](installer.iss).
 - Butuh Inno Setup 6. Kalau belum ada: `winget install JRSoftware.InnoSetup`.

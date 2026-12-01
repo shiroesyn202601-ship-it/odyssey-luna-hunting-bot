@@ -267,10 +267,39 @@ class BrowserIO:
         self.page.keyboard.type(text, delay=35)
 
     def click(self, x, y):
+        x, y = self._page_xy(x, y)
+        self.page.mouse.click(x, y)
+
+    def _page_xy(self, x, y):
         if self.box:                            # game pixels -> page pixels (picture scaled with bars)
             left, top, w, h, gw, gh = self.box
             x, y = left + x * w / gw, top + y * h / gh
-        self.page.mouse.click(int(x), int(y))
+        return int(x), int(y)
+
+    def _no_context_menu(self):
+        """A right-button drag must not open the browser's right-click menu over the game."""
+        if getattr(self, "_ctx_off", None) is self.page:
+            return
+        js = "window.addEventListener('contextmenu', e => e.preventDefault(), true)"
+        for fr in self.page.frames:
+            try:
+                fr.evaluate(js)
+            except Exception:
+                pass
+        self._ctx_off = self.page
+
+    def mouse_down(self, x, y, button="right"):
+        if button == "right":
+            self._no_context_menu()
+        self.page.mouse.move(*self._page_xy(x, y))
+        self.page.mouse.down(button=button)
+
+    def mouse_move(self, x, y):
+        self.page.mouse.move(*self._page_xy(x, y))
+
+    def mouse_up(self, x, y, button="right"):
+        self.page.mouse.move(*self._page_xy(x, y))
+        self.page.mouse.up(button=button)
 
     # ----- window -----
     def set_window(self, state):  # "minimized" | "normal" | "maximized"
@@ -323,6 +352,20 @@ class WindowIO:
         import pydirectinput
         pydirectinput.click(*self.win.to_screen(x, y))
         time.sleep(0.05)
+
+    def mouse_down(self, x, y, button="right"):
+        import pydirectinput
+        pydirectinput.moveTo(*self.win.to_screen(x, y))
+        pydirectinput.mouseDown(button=button)
+
+    def mouse_move(self, x, y):
+        import pydirectinput
+        pydirectinput.moveTo(*self.win.to_screen(x, y))
+
+    def mouse_up(self, x, y, button="right"):
+        import pydirectinput
+        pydirectinput.moveTo(*self.win.to_screen(x, y))
+        pydirectinput.mouseUp(button=button)
 
     def set_window(self, state):
         pass

@@ -15,7 +15,7 @@ from PIL import Image, ImageTk
 
 from lunabot import accounts, avoid, captcha, config, instance
 from lunabot.screen import set_dpi_aware
-from lunabot.idle_watch import IdleWatch
+from lunabot.idle_watch import IdleWatch, MouseWatch
 from lunabot.worker import BotWorker
 
 SLOT_KEYS = [str(i) for i in range(1, 10)] + ["0"] + [f"C+{i}" for i in range(1, 10)] + ["C+0"]
@@ -156,6 +156,7 @@ class App(ctk.CTk):
             self._build_right()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self._idle = IdleWatch()
+        self._mouse = MouseWatch()              # player moving the mouse over the game: camera turns wait
         self._active_at = time.time()       # last hunting progress (kill / EXP) or user touch on this window
         self._progress = None
         self._idle_warned = False
@@ -208,6 +209,8 @@ class App(ctk.CTk):
         # window of the app, not part of the page: the bot's screenshots of the game never contain it)
         self.toast = Overlay(self, alpha=0.75, font_size=28)
         self.feed = ActionFeed(self)            # what the bot pressed / clicked and why, right-middle
+        self.status_badge = StatusBadge(self)   # small: "bot aktif", camera turns on / paused (countdown)
+        self._popups = (self.toast, self.feed, self.status_badge)   # see-through popups kept above this window
         self._badge_state = None
         self._toast_job = None
         self.game_hidden = bool(ui.get("hide_game", False))
@@ -699,6 +702,16 @@ class App(ctk.CTk):
         self._note(pg, "Titik dicatat saat Mulai. Pulang lewat world map (W): game sendiri yang cari jalan, "
                        "tepat ke titik. Di dalam batas monster didahulukan; keluar batas: pulang dulu, hanya lawan "
                        "yang menyerang.")
+        cam = self.cfg.get("camera") or {}
+        self.camera_on = ctk.BooleanVar(value=cam.get("enabled", True))
+        self._switch(pg, "Putar kamera acak (tahan klik kanan + geser mouse)", self.camera_on)
+        self._row(pg, "Jeda paling cepat (detik)", "camera_every_min", cam.get("every_min", 20))
+        self._row(pg, "Jeda paling lama (detik)", "camera_every_max", cam.get("every_max", 90))
+        self._row(pg, "Lama geser paling singkat (detik)", "camera_drag_min", cam.get("drag_min", 0.6))
+        self._row(pg, "Lama geser paling lama (detik)", "camera_drag_max", cam.get("drag_max", 3.0))
+        self._note(pg, "Waktu, arah geser, dan lamanya acak tiap kali. Klik kanan mulai dari tanah kosong di "
+                       "kanan bawah (kiri tombol-tombol menu). Tidak dilakukan saat baru kena pukul / world map "
+                       "terbuka.")
 
         # --- Hindari ---
         self._build_avoid(pages["Hindari"])
@@ -951,6 +964,12 @@ class App(ctk.CTk):
         rc["below"] = min(0.9, max(0.01, _num(self.gen["rest_below"].get(), 15) / 100))
         rc["until"] = min(1.0, max(rc["below"] + 0.05, _num(self.gen["rest_until"].get(), 95) / 100))
         rc["walk_steps"] = int(min(6, max(1, _num(self.gen["rest_walk_steps"].get(), 2))))
+        cam = cfg.setdefault("camera", {})
+        cam["enabled"] = self.camera_on.get()
+        cam["every_min"] = min(3600.0, max(3.0, _num(self.gen["camera_every_min"].get(), 20)))
+        cam["every_max"] = min(3600.0, max(cam["every_min"], _num(self.gen["camera_every_max"].get(), 90)))
+        cam["drag_min"] = min(10.0, max(0.2, _num(self.gen["camera_drag_min"].get(), 0.6)))
+        cam["drag_max"] = min(15.0, max(cam["drag_min"], _num(self.gen["camera_drag_max"].get(), 3.0)))
         cc = cfg.setdefault("captcha", {})
         cc["enabled"] = self.captcha_on.get()
         cc["notify"] = self.captcha_notify.get()
@@ -1164,6 +1183,7 @@ class App(ctk.CTk):
                 self.game_ph.place(relx=0.5, rely=0.5, anchor="center")
             self._update_badge(w, shown)
             self._update_feed(w, shown)
+            self._update_status(w, shown)
         self._watch_captcha(w, bot)
         if self._check_idle(w, bot, stats):
             return                          # the app was closed
@@ -1219,6 +1239,40 @@ class App(ctk.CTk):
         x = gx + gw - self.feed.winfo_reqwidth() - 14
         y = gy + gh // 2 - self.feed.winfo_reqheight() // 2
         self.feed.place_at(x, y)
+
+    def _update_status(self, w, shown):
+        """Player moves the mouse over the game -> camera turns wait until the mouse was still 1 minute. A small
+        see-through badge above the action list: bot active, camera turns active / paused with a countdown."""
+        bot = w.bot
+        if not (shown and w.running and bot) or self.game_hidden or self.state() == "iconic":
+            self.status_badge.hide()
+            return
+        from lunabot.bot import CAMERA_HOLD
+        gx, gy = self.game_host.winfo_rootx(), self.game_host.winfo_rooty()
+        gw, gh = self.game_host.winfo_width(), self.game_host.winfo_height()
+        now = time.time()
+        cam_on = bool(getattr(bot, "ccfg", {}).get("enabled", False))
+        if cam_on:
+            try:
+                if self._mouse.touched(int(self.wm_frame(), 16), (gx, gy, gw, gh)):
+                    if now >= bot.camera_hold_until:
+                        logging.getLogger("lunabot").info(
+                            "Mouse digerakkan pemain -> putar kamera acak dijeda (lanjut setelah mouse diam 1 menit)")
+                    bot.camera_hold_until = now + CAMERA_HOLD
+            except Exception:
+                pass
+        left = bot.camera_hold_until - now if cam_on else 0
+        parts = [("●", "Bot aktif", "#5ee39a")]
+        if cam_on and left > 0:
+            parts.append(("‖", "Kamera jeda %d:%02d" % divmod(int(left + 0.99), 60), "#ffc94d"))
+        elif cam_on:
+            parts.append(("⟳", "Kamera acak", "#6ff2dc"))
+        self.status_badge.set_parts(parts)
+        self.status_badge.update_idletasks()
+        fh = self.feed.winfo_reqheight()
+        x = gx + gw - self.status_badge.winfo_reqwidth() - 14
+        y = gy + gh // 2 - fh // 2 - self.status_badge.winfo_reqheight() - 4
+        self.status_badge.place_at(x, y)
 
     def _update_buttons(self, w, bot, stats):
         """Each button is usable only when what it does makes sense now (game open, in a map, calibrated)."""
@@ -1335,7 +1389,8 @@ class Overlay(tk.Toplevel):
             self._shown = pos
         if self.state() == "withdrawn":
             self.deiconify()
-        self.lift()
+            self.lift()                         # Tk only really shows a borderless window on lift
+        _stack_on_owner(self, self.master)      # right above its app window, not above every program
 
     def fade_out(self, after, steps=8, ms=35):
         """Fade away, then hide."""
@@ -1368,17 +1423,85 @@ def _key_name(key):
     return "+".join(p if len(p) <= 1 else p[:1].upper() + p[1:] for p in parts)
 
 
+def _stack_on_owner(popup, owner):
+    """Put a see-through popup right above its own app window in the Windows z-order (not above every
+    window): another program over the app covers the popup too, and each bot window keeps its own."""
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        u.GetWindow.restype = ctypes.c_void_p
+        u.GetWindowLongW.restype = ctypes.c_long
+        me = int(popup.wm_frame(), 16)
+        app = int(owner.wm_frame(), 16)
+        above = u.GetWindow(ctypes.c_void_p(app), 3)            # GW_HWNDPREV: the window right above the app
+        if above == me:
+            return                                              # already in place
+        mine = {me}
+        for other in getattr(owner, "_popups", ()):
+            try:
+                mine.add(int(other.wm_frame(), 16))
+            except Exception:
+                pass
+        while above and above in mine:                          # our other popups may sit there: go past them
+            above = u.GetWindow(ctypes.c_void_p(above), 3)
+        app_top = u.GetWindowLongW(ctypes.c_void_p(app), -20) & 0x8           # app itself "always on top"
+        if not above:
+            above = -1 if app_top else 0                        # HWND_TOPMOST / HWND_TOP
+        elif not app_top and u.GetWindowLongW(ctypes.c_void_p(above), -20) & 0x8:
+            above = 0                                           # a topmost window: top of the normal windows
+        me_top = u.GetWindowLongW(ctypes.c_void_p(me), -20) & 0x8
+        if me_top and not app_top:
+            u.SetWindowPos(ctypes.c_void_p(me), ctypes.c_void_p(-2), 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x200)
+        # SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER
+        u.SetWindowPos(ctypes.c_void_p(me), ctypes.c_void_p(above), 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x200)
+    except Exception:
+        popup.lift(owner)
+
+
+def _mix(a, b, t):
+    """Colour between a and b ('#rrggbb'), t = 0..1."""
+    ca = [int(a[i:i + 2], 16) for i in (1, 3, 5)]
+    cb = [int(b[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(ca, cb))
+
+
+# colour of a line in the action list, by what it is for (first match wins)
+FEED_GROUPS = [
+    (("captcha",), "#ff9ad5"),                                                      # captcha: pink
+    (("potion", "duduk", "berdiri", "mp sudah", "istirahat"), "#7fe0ff"),           # HP / MP: light blue
+    (("buff", "diri sendiri"), "#8ff0a4"),                                          # buff: green
+    (("serang", "skill"), "#ff9e6b"),                                               # attack: orange
+    (("cari", "pilih monster", "macet", "hindari", "target"), "#ffe066"),           # finding a monster: yellow
+    (("map", "jalan", "titik", "balik", "pindah"), "#b4a7ff"),                      # moving: purple
+    (("kamera",), "#6ff2dc"),                                                       # camera turn: teal
+]
+FEED_OTHER = "#e6e6e6"                                                              # the rest (focus, chat ...)
+
+
+def _feed_color(why):
+    w = (why or "").lower()
+    for words, color in FEED_GROUPS:
+        if any(k in w for k in words):
+            return color
+    return FEED_OTHER
+
+
 class ActionFeed(tk.Toplevel):
-    """Chat-like list over the game: yellow text with a thin black outline, no box behind it. Newest line at
-    the bottom, 8 at most (the oldest goes away). Clicks pass through it to the game, it never takes the
-    keyboard and is not in the bot's screenshots (it is a window of the app, not part of the page)."""
+    """Chat-like list over the game: coloured text (by kind of action) with a thin dark outline, no box behind
+    it. Newest line at the bottom, 8 at most. A new line slides the others up and lights up white for a moment;
+    older lines get dimmer. Clicks pass through it to the game, it never takes the keyboard and is not in the
+    bot's screenshots (it is a window of the app, not part of the page). It sits right above its own app window
+    only, so other programs over the app cover it."""
     LINES = 8
     KEY = "#010203"                             # this colour is see-through (the whole background)
-    W, LINE_H = 420, 19
-    COLORS = ["#ffe14d", "#ffdc45", "#f7d23f", "#efc93a", "#e6c035", "#ddb730", "#d4ae2c", "#cba528"]
+    W, LINE_H = 440, 20
+    FRAME_MS = 20                               # animation frame
+    FLASH_S = 0.9                               # new line / counter up: white -> its own colour
+    DIM = 0.55                                  # oldest line this much toward grey
 
     def __init__(self, app):
         super().__init__(app)
+        self.app = app
         self.withdraw()
         self.overrideredirect(True)
         self.transient(app)
@@ -1387,10 +1510,12 @@ class ActionFeed(tk.Toplevel):
         self.canvas = tk.Canvas(self, width=self.W, height=self.LINES * self.LINE_H + 6, bg=self.KEY,
                                 highlightthickness=0, bd=0)
         self.canvas.pack()
-        self.font = (FONT, 10, "bold")
-        self._lines = None
+        self.font = (FONT, 10)                  # normal weight (bold looked too heavy over the game)
+        self._lines = []                        # [(key, why, n)]
+        self._born = []                         # when each line appeared / last counted up
+        self._slide = 0.0                       # lines still to slide up (animation)
+        self._job = None
         self._pos = None
-        self._styled = False
 
     def _style(self):
         """No activation (keyboard stays in the game), no taskbar button, clicks go through."""
@@ -1403,26 +1528,68 @@ class ActionFeed(tk.Toplevel):
             want = 0x08000000 | 0x00000080 | 0x00000020
             if ex & want != want:
                 u.SetWindowLongW(hwnd, -20, ctypes.c_long(ex | want))
-            self._styled = True
         except Exception:
             pass
 
     def set_lines(self, lines):
+        lines = list(lines[-self.LINES:])
         if lines == self._lines:
             return
-        self._lines = lines
+        old, now = self._lines, time.time()
+        ids = [(k, w) for k, w, _ in lines]
+        prev = [(k, w) for k, w, _ in old]
+        shift = len(lines)                      # how many lines are new (the rest moved up)
+        for s in range(len(lines) + 1):
+            keep = len(lines) - s
+            if keep <= len(prev) and ids[:keep] == prev[len(prev) - keep:]:
+                shift = s
+                break
+        keep = len(lines) - shift
+        born = (self._born[len(self._born) - keep:] if keep else []) + [now] * shift
+        if shift == 0 and lines and old and lines[-1][2] != old[-1][2]:
+            born[-1] = now                      # the same line counted up (x2, x3 ...): light it up again
+        self._born, self._lines = born, lines
+        if shift and old:
+            self._slide = min(float(self.LINES), self._slide + shift)
+        self._animate()
+
+    def _animate(self):
+        if self._job:
+            self.after_cancel(self._job)
+            self._job = None
+        self._draw()
+        now = time.time()
+        if self._slide > 0 or any(now - b < self.FLASH_S for b in self._born):
+            self._job = self.after(self.FRAME_MS, self._tick)
+
+    def _tick(self):
+        self._job = None
+        if self._slide > 0:
+            self._slide = max(0.0, self._slide - max(0.08, self._slide / 4))   # ease out
+        self._animate()
+
+    def _draw(self):
         c = self.canvas
         c.delete("all")
-        lines = lines[-self.LINES:]
-        top = self.LINES - len(lines)             # newest line always at the bottom
+        lines, now = self._lines, time.time()
+        top = self.LINES - len(lines)           # newest line always at the bottom
+        bottom = self.LINES * self.LINE_H + 6
         for i, (key, why, n) in enumerate(lines):
             age = len(lines) - 1 - i
+            y = 3 + (top + i + self._slide) * self.LINE_H + self.LINE_H // 2
+            if y - self.LINE_H // 2 > bottom:
+                continue                        # still below the list (sliding in)
             text = f"[{key}]  {why}" + (f"  ×{n}" if n > 1 else "")
-            x, y = self.W - 4, 3 + (top + i) * self.LINE_H + self.LINE_H // 2
-            for dx, dy in ((-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)):
+            color = _mix(_feed_color(why), "#8a8a8a", self.DIM * age / (self.LINES - 1))
+            fresh = 1 - min(1.0, (now - self._born[i]) / self.FLASH_S) if i < len(self._born) else 0
+            if fresh > 0:
+                color = _mix(color, "#ffffff", fresh)
+            x = self.W - 16
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):          # thin outline: readable, not heavy
                 c.create_text(x + dx, y + dy, text=text, font=self.font, fill="#000000", anchor="e")
-            c.create_text(x, y, text=text, font=self.font, fill=self.COLORS[min(age, len(self.COLORS) - 1)],
-                          anchor="e")
+            c.create_text(x, y, text=text, font=self.font, fill=color, anchor="e")
+            r = 4 if age == 0 else 3            # coloured dot: kind of action at a glance; newest is bigger
+            c.create_oval(x + 8 - r, y - r, x + 8 + r, y + r, fill=color, outline="#000000")
 
     def place_at(self, x, y):
         if self._pos != (x, y):
@@ -1430,8 +1597,69 @@ class ActionFeed(tk.Toplevel):
             self._pos = (x, y)
         if self.state() == "withdrawn":
             self.deiconify()
+            self.lift()                         # Tk only really shows a borderless window on lift
         self._style()                           # Tk may put its own style back (show / lift)
-        self.lift()
+        _stack_on_owner(self, self.app)         # right above its app window, not above every program
+
+    def hide(self):
+        if self.state() != "withdrawn":
+            self.withdraw()
+        self._pos = None
+
+
+class StatusBadge(tk.Toplevel):
+    """Small see-through status pill over the game (right, above the action list): bot active, random camera
+    turns active / paused with a countdown. Clicks pass through, never takes the keyboard."""
+    KEY = "#010203"
+    H = 20
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.withdraw()
+        self.overrideredirect(True)
+        self.transient(app)
+        self.configure(bg=self.KEY)
+        self.attributes("-transparentcolor", self.KEY)
+        self.attributes("-alpha", 0.72)
+        self.canvas = tk.Canvas(self, width=10, height=self.H, bg=self.KEY, highlightthickness=0, bd=0)
+        self.canvas.pack()
+        self.font = (FONT, 9)
+        self._parts = None
+        self._pos = None
+
+    def set_parts(self, parts):
+        if parts == self._parts:
+            return
+        self._parts = parts
+        c = self.canvas
+        c.delete("all")
+        x, items = 8, []
+        for i, (icon, text, color) in enumerate(parts):
+            if i:
+                items.append(c.create_text(x, self.H // 2, text="·", font=self.font, fill="#9aa0a6", anchor="w"))
+                x = c.bbox(items[-1])[2] + 5
+            items.append(c.create_text(x, self.H // 2, text=icon, font=self.font, fill=color, anchor="w"))
+            x = c.bbox(items[-1])[2] + 3
+            items.append(c.create_text(x, self.H // 2, text=text, font=self.font, fill="#e8eaed", anchor="w"))
+            x = c.bbox(items[-1])[2] + 6
+        w = x + 2
+        r = self.H // 2 - 1
+        bg = c.create_polygon(r, 0, w - r, 0, w, 0, w, r, w, self.H - 1 - r, w, self.H - 1, w - r, self.H - 1,
+                              r, self.H - 1, 0, self.H - 1, 0, self.H - 1 - r, 0, r, 0, 0,
+                              smooth=True, fill="#14171c", outline="#3a404a")
+        c.tag_lower(bg)
+        c.configure(width=w + 1)
+
+    def place_at(self, x, y):
+        if self._pos != (x, y):
+            self.geometry(f"+{x}+{y}")
+            self._pos = (x, y)
+        if self.state() == "withdrawn":
+            self.deiconify()
+            self.lift()                         # Tk only really shows a borderless window on lift
+        ActionFeed._style(self)                 # clicks go through, no activation, no taskbar button
+        _stack_on_owner(self, self.app)
 
     def hide(self):
         if self.state() != "withdrawn":

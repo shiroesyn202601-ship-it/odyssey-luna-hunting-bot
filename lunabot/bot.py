@@ -39,6 +39,21 @@ DEATH_DEFAULTS = {
     "return_tolerance": 4,      # map units: close enough to the death spot
     "nav_max_minutes": 6.0,     # give up walking back after this long (then hunt where it is)
 }
+class _PlayerMouse(Exception):
+    """The player moved the mouse over the game while the bot was turning the camera."""
+
+
+CAMERA_DEFAULTS = {
+    "enabled": True,            # now and then: hold the right mouse button and drag = turn the camera
+    "every_min": 20.0,          # seconds between two turns: random in [every_min, every_max]
+    "every_max": 90.0,
+    "drag_min": 0.6,            # how long the button is held while dragging: random in [drag_min, drag_max]
+    "drag_max": 3.0,
+}
+# where the right-button drag starts: empty ground left of the bottom-right buttons, under "WAR ZONE"
+# (game pixels from the right / bottom edge: x from W-262 to W-198, y from H-52 to H-32)
+CAMERA_FROM = (262, 198, 52, 32)
+CAMERA_HOLD = 60.0     # s: the player moved the mouse over the game -> no camera turn until it was still this long
 
 
 MIN_CLICK = 160        # px: a shorter walking click can land on the character itself (zoomed out) -> no step
@@ -46,6 +61,9 @@ HIT_WINDOW = 3.0        # s: HP compared with the highest HP of this long ago ..
 HIT_DROP = 0.008        # ... lower by this much (about 1 px of the HP bar) = the character got hit
 SAFE_AFTER_HIT = 6.0    # s without a hit before walking back to the spot
 LOST_TARGET_HP = 0.5   # target gone while the monster still had this much HP -> lost, not killed
+HOME_QUIET = 4.0       # s without any target (and Tab finding nothing) before walking back to the spot
+LOST_GRACE = 8.0       # s after a target was lost with HP left: look for it again (Tab), never walk back
+FAR_LEASH = 2.0        # farther than this x the area limit: walk back before looking for new monsters
 POTION_CONFIRM = 3.5   # after a potion, wait (max) this long for the bar to go up before another one
 
 
@@ -104,6 +122,9 @@ class HuntingBot:
             self.buff_ready_at.append(ready)
         self.blocked_angles = []
         self.rcfg = {**REST_DEFAULTS, **(cfg.get("rest") or {})}
+        self.ccfg = {**CAMERA_DEFAULTS, **(cfg.get("camera") or {})}
+        self._camera_at = getattr(self, "_camera_at", None)     # next camera turn (kept across saves)
+        self.camera_hold_until = getattr(self, "camera_hold_until", 0.0)   # player using the mouse (set by the app)
         # potion stock guess: a potion that doesn't raise the bar several times in a row = empty
         self.pot_check = {"hp": None, "mp": None}     # (value when pressed, time) waiting to be judged
         self.pot_last = {}              # kind -> (value, time) of the last potion: wait until the bar shows it
@@ -1139,6 +1160,12 @@ class HuntingBot:
                 return trail[i - 1] if d <= 3 and i > 0 else p
         return tuple(self.home["pos"])
 
+    def _home_dist(self, frame):
+        cur = self.coords(frame) if self.home else None
+        if cur is None:
+            return 0.0
+        return math.hypot(cur[0] - self.home["pos"][0], cur[1] - self.home["pos"][1])
+
     def _very_far(self, frame):
         """Farther than the hunt-area limit from the spot."""
         if not (self.home and self.acfg.get("enabled", True)) or time.time() < self.home_block_until:
@@ -1361,6 +1388,8 @@ class HuntingBot:
             return True
         if self.rest:
             return self._rest_step(frame, hp, mp, now)
+        if self._camera_step(frame, now):
+            return True
         # MP gone: rest only when nothing is fighting the character (8 s without a hit, no target); without
         # MP the skill key still makes the character hit with its normal attack, standing still just dies
         if hit > 8.0 and self._should_rest(mp, now) and not self.has_target(frame):
@@ -1372,6 +1401,10 @@ class HuntingBot:
         if self.has_target(frame):
             self.stats["target"] = True
             now = time.time()
+            self._target_seen_at = now
+            if self.homing:                     # walking back, a monster got targeted: fight it first
+                log.info("Ada monster ditarget saat balik ke titik -> bunuh dulu, balik setelah aman")
+                self.homing = None
             self.target_since = self.target_since or now
             reason = self._target_stuck(frame, now)
             if reason:
@@ -1405,6 +1438,7 @@ class HuntingBot:
                 self.stats["lost"] = self.stats.get("lost", 0) + 1
                 log.info("Target lepas padahal HP monster masih %d%% (belum mati) -> tidak dihitung kill, "
                          "cari/serang lagi", round(last_hp * 100))
+                self._lost_at = now
             elif self.was_targeting:
                 self.stats["kills"] += 1
                 try:
@@ -1419,7 +1453,7 @@ class HuntingBot:
             # a monster close by always comes first (Tab picks the nearest one, also one that is hitting the
             # character); only when none is in reach does the character walk (one step per tick) back to the
             # spot, so a monster met on the way is fought first too
-            after_kill, self._after_kill = self._after_kill, False
+            after_kill = self._after_kill
             self.doing("Cari monster")
             # dragged very far from the spot (Tab kept picking the next monster further away): walk back and
             # only fight what is hitting the character, until it is back within twice the limit
@@ -1433,17 +1467,29 @@ class HuntingBot:
                     self.find_failures = 0
                 self._sleep(self.cfg["timing"].get("tick", 0.15))
                 return True
-            if self._very_far(frame):
-                if self._home_check(frame, now, after_kill=True):
+            # the monster being fought comes first: walk back only when no monster was targeted for HOME_QUIET s,
+            # none was lost with HP left in the last LOST_GRACE s, and Tab finds nothing now. A target bar
+            # missing for a moment (monster behind something, lost target, a kill counted too early) used to
+            # open the world map right away, leaving a monster that was still alive
+            quiet = (now - getattr(self, "_target_seen_at", 0.0) >= HOME_QUIET
+                     and now - getattr(self, "_lost_at", 0.0) >= LOST_GRACE)
+            far = self._very_far(frame)
+            if far and quiet and self._home_dist(frame) > FAR_LEASH * self.acfg["radius"]:
+                if self._home_check(frame, now, after_kill=True):      # dragged very far: back first
+                    self._after_kill = False
                     self._sleep(self.cfg["timing"].get("tick", 0.15))
                     return True
             if self.acquire_target(frame):
                 if self.homing:
                     log.info("Ada monster di dekat -> hajar dulu, lanjut balik ke titik setelahnya")
                     self.homing = None
+                self._after_kill = False
                 self.find_failures = 0
-            elif self._home_check(self.last_frame, time.time(), after_kill=after_kill or self.homing is not None):
-                pass                               # no monster in reach -> one step back to the spot
+            elif not quiet and not self.homing:
+                self.doing("Cek monster di sekitar sebelum balik ke titik")    # wait a moment, Tab again
+            elif self._home_check(self.last_frame, time.time(),
+                                  after_kill=after_kill or far or self.homing is not None):
+                self._after_kill = False           # no monster in reach -> one step back to the spot
             else:
                 self.find_failures += 1
                 if self.find_failures >= self.tcfg.get("roam_after_failures", 3):
@@ -1467,6 +1513,83 @@ class HuntingBot:
             # count it once: the lower HP is the new reference, a further drop is the next hit
             hist.clear()
             hist.append((now, hp))
+
+    # ---------- random camera turns ----------
+    def _camera_step(self, frame, now):
+        """Every few seconds (random), hold the right mouse button on empty ground near the bottom-right and
+        drag it around for a random time along a random path: the camera turns like a player would turn it.
+        True when it turned the camera (this step is used up)."""
+        c = self.ccfg
+        if not c.get("enabled", True):
+            return False
+        lo = max(3.0, float(c.get("every_min", 20)))
+        hi = max(lo, float(c.get("every_max", 90)))
+        if now < self.camera_hold_until:        # the player is using the mouse: wait until it was still 1 minute
+            if self._camera_at is None or self._camera_at < self.camera_hold_until:
+                self._camera_at = self.camera_hold_until + random.uniform(1, 6)
+            return False
+        if self._camera_at is None:
+            self._camera_at = now + random.uniform(lo, hi)
+            return False
+        if now < self._camera_at:
+            return False
+        if self._under_attack(now) and now - getattr(self, "_hit_at", 0.0) < 1.5 or self._map_open(frame):
+            self._camera_at = now + random.uniform(2, 6)       # just hit / world map open: a bit later
+            return False
+        self._camera_at = now + random.uniform(lo, hi)
+        dmin = max(0.2, float(c.get("drag_min", 0.6)))
+        dur = random.uniform(dmin, max(dmin, float(c.get("drag_max", 3.0))))
+        self._turn_camera(frame, dur)
+        return True
+
+    def _turn_camera(self, frame, dur):
+        h, w = frame.shape[:2]
+        fx0, fx1, fy0, fy1 = CAMERA_FROM
+        x, y = random.uniform(w - fx0, w - fx1), random.uniform(h - fy0, h - fy1)
+        x0, y0 = x, y
+        # allowed area for the pointer while dragging: mostly sideways (turn), a little up / down (tilt)
+        xmin, xmax, ymin, ymax = w * 0.3, w - 12, h - 160, h - 6
+        # a random path: 1-4 legs, each to a random point, with short random pauses in between
+        legs = random.randint(1, 4)
+        cuts = sorted(random.uniform(0, 1) for _ in range(legs - 1))
+        shares = [b - a for a, b in zip([0.0] + cuts, cuts + [1.0])]
+        self._note("klik kanan", "Putar kamera acak (%.1f dtk)" % dur)
+        self.doing("Putar kamera acak")
+        self.io.mouse_down(int(x), int(y), "right")
+        try:
+            for share in shares:
+                leg = max(0.15, dur * share)
+                pause = random.uniform(0, min(0.4, leg * 0.3)) if random.random() < 0.4 else 0.0
+                move = leg - pause
+                tx = min(xmax, max(xmin, x + random.choice((-1, 1)) * random.uniform(40, 360)))
+                ty = min(ymax, max(ymin, y + random.uniform(-70, 50)))
+                sx, sy, t0 = x, y, time.time()
+                while True:
+                    if time.time() < self.camera_hold_until:
+                        raise _PlayerMouse()
+                    k = min(1.0, (time.time() - t0) / move)
+                    e = k * k * (3 - 2 * k)                             # ease in-out
+                    x = sx + (tx - sx) * e + random.uniform(-1.5, 1.5)
+                    y = sy + (ty - sy) * e + random.uniform(-1.0, 1.0)
+                    x, y = min(xmax, max(xmin, x)), min(ymax, max(ymin, y))
+                    self.io.mouse_move(int(x), int(y))
+                    if k >= 1.0:
+                        break
+                    time.sleep(random.uniform(0.015, 0.035))
+                if pause:
+                    time.sleep(pause)
+        except _PlayerMouse:
+            log.info("Mouse digerakkan pemain -> putar kamera dihentikan, lanjut setelah mouse diam 1 menit")
+        finally:
+            try:
+                self.io.mouse_up(int(x), int(y), "right")
+            except Exception as e:
+                log.debug("Lepas klik kanan gagal: %s", e)
+        log.info("Putar kamera acak: tahan klik kanan %.1f dtk, %d gerakan, geser %+d px", dur, legs, int(x - x0))
+        # the screen -> map direction learned from walking is wrong after a turn: learn it again
+        self.nav_samples = []
+        self.blocked_angles = []
+        time.sleep(0.15)
 
     def _under_attack(self, now):
         return now - getattr(self, "_hit_at", 0.0) < SAFE_AFTER_HIT

@@ -43,6 +43,13 @@ rest:                       # MP & potion MP habis -> cari tempat aman dekat spo
   until: 0.95               # berdiri lagi kalau MP sudah segini
   walk_steps: 2             # jauh jalan dari spot (x jarak jalan-jalan)
   max_minutes: 5.0
+camera:                     # sesekali tahan klik kanan + geser mouse = putar kamera (acak)
+  enabled: true
+  every_min: 20             # jeda antar putar kamera: acak antara every_min..every_max detik
+  every_max: 90
+  drag_min: 0.6             # lama tahan klik kanan sambil geser: acak antara drag_min..drag_max detik
+  drag_max: 3.0
+
 captcha:                    # jendela "Verify Captcha": kode dibaca (contoh angka + OCR Windows), diketik, lalu OK
   enabled: true
   notify: true              # notifikasi Windows + jendela bot dibawa ke depan saat captcha muncul

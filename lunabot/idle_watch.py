@@ -42,3 +42,25 @@ class IdleWatch:
                 active = True                               # key / click while this window is in front
             self._input = li.dwTime
         return active
+
+
+class MouseWatch:
+    """The player moved the mouse (or pressed a mouse button) over the game area of this app window.
+    The bot's own mouse actions go to Chrome through the page (CDP) and don't move the real pointer."""
+
+    def __init__(self):
+        self._pos = None
+
+    def touched(self, root, rect) -> bool:
+        """rect = (x, y, w, h) of the game on the screen; root = the app window (the pointer must be over it,
+        not over another program in front)."""
+        pt = WT.POINT()
+        _u.GetCursorPos(ctypes.byref(pt))
+        pos, last, self._pos = (pt.x, pt.y), self._pos, (pt.x, pt.y)
+        x, y, w, h = rect
+        if not (x <= pt.x < x + w and y <= pt.y < y + h) or not IdleWatch._mine(_u.WindowFromPoint(pt), root):
+            return False
+        if last is not None and pos != last:
+            return True
+        return bool(_u.GetAsyncKeyState(0x01) & 0x8000 or _u.GetAsyncKeyState(0x02) & 0x8000
+                    or _u.GetAsyncKeyState(0x04) & 0x8000)
