@@ -2,6 +2,16 @@
 
 Bot hunting untuk Odyssey Luna (https://play.odysseyluna.com/) dengan tampilan aplikasi Windows.
 
+## Cara install (PC baru)
+1. Pasang **Google Chrome** kalau belum ada (https://www.google.com/chrome/).
+2. Buka https://github.com/shiroesyn202601-ship-it/odyssey-luna-hunting-bot/releases/latest lalu download
+   **`LunaHuntingBot-Setup-<versi>.exe`** di bagian *Assets*.
+3. Jalankan file itu → **Next → Install → Finish**. Tidak perlu admin.
+   Kalau muncul "Windows protected your PC", klik **More info → Run anyway** (installer belum bertanda tangan digital).
+4. Buka **Luna Hunting Bot** dari Desktop / Start Menu.
+
+Update: download installer versi terbaru lalu jalankan lagi. Pengaturan & akun tidak hilang.
+
 ## Fitur
 - Pilih monster terdekat otomatis (Tab), pakai skill sesuai prioritas & cooldown.
 - Minum potion HP/MP otomatis di bawah batas yang Anda atur.
@@ -50,7 +60,9 @@ build-installer.bat 1.0.1
 ```
 - Hasilnya `installer/LunaHuntingBot-Setup-<versi>.exe`. Bagikan file ini saja.
 - **Naikkan nomor versi setiap rilis.** Pakai format `MAJOR.MINOR.PATCH`: perbaikan bug = PATCH, fitur baru = MINOR.
-  Rilis terakhir: **1.3.0** (2026-12-01): putar kamera acak (jeda saat mouse dipakai) + pil status; daftar aksi berwarna & menempel di jendela bot; monster yang diserang dihabisi dulu sebelum balik ke titik.
+  Rilis terakhir: **1.4.0** (2026-12-03): jeda berkala menggantikan istirahat MP; safe zone jadi bawaan saat mati; perbaikan tampilan daftar akun; installer mengecek Google Chrome; installer diunduh dari GitHub Releases.
+- Setelah installer jadi, unggah ke GitHub Releases:
+  `gh release create v<versi> installer/LunaHuntingBot-Setup-<versi>.exe --title "Luna Hunting Bot <versi>" --notes "..."`
 - Skrip ini build PyInstaller ke `build/installer-dist/` (terpisah dari `dist/`, jadi data Anda di `dist/` aman
   dan tidak perlu backup). Setelah itu Inno Setup mengompilasi [installer.iss](installer.iss).
 - Butuh Inno Setup 6. Kalau belum ada: `winget install JRSoftware.InnoSetup`.
@@ -61,7 +73,7 @@ build-installer.bat 1.0.1
   pengguna tidak hilang (uninstall pun tidak menghapusnya).
 - Isi installer hanya program (exe + `_internal`). Data pribadi seperti `accounts.yaml` atau `browser-profile/`
   tidak pernah ikut.
-- Pengguna wajib sudah punya Google Chrome.
+- Pengguna wajib sudah punya Google Chrome. Kalau belum, installer memberi tahu dan menawarkan membuka halaman download Chrome.
 - Sebelum dibagikan, tes dulu: jalankan installer, buka aplikasinya, lalu uninstall.
 
 ## Instalasi dari source (untuk developer)
