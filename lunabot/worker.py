@@ -59,8 +59,11 @@ class BotWorker(threading.Thread):
                     elif not self.bot.step():
                         self._set_running(False)
                     else:
+                        brk = self.bot.brk
                         self.status = ("Bangkit..." if self.bot.death else
-                                       "Istirahat" if self.bot.rest else "Berburu")
+                                       "Pulihkan & balik" if self.bot.rest else
+                                       "Jeda" if brk and brk.get("phase") == "pause" else
+                                       "Balik untuk jeda" if brk else "Berburu")
                 elif self.autologin and self.bot:
                     if time.time() - last_preview >= 1.0:
                         last_preview = time.time()
@@ -234,7 +237,8 @@ class BotWorker(threading.Thread):
             return
         res = self.bot.avoid_target(source="manual")
         if not res:
-            log.warning("Tidak ada monster yang ditarget: klik / Tab monsternya di game dulu, lalu tekan tombol ini.")
+            log.warning("Tidak ada monster yang ditarget (atau namanya tertutup): klik / Tab monsternya di game "
+                        "dulu, lalu tekan tombol ini.")
             self.info("Target dulu monsternya di game, lalu tekan lagi")
             return
         e, new = res
@@ -242,6 +246,7 @@ class BotWorker(threading.Thread):
         log.info("%s %s di daftar hindari%s.", label, "ditambahkan" if new else "sudah ada",
                  " (" + e["map"] + ")" if e["map"] else "")
         self.info(("Ditambahkan ke daftar hindari: " if new else "Sudah ada di daftar hindari: ") + label)
+        self.bot._avoid_check_at = 0.0          # the one targeted now is let go at the next tick (not killed first)
 
     def _cmd_cancel_login(self):
         if self.autologin:
@@ -264,8 +269,10 @@ class BotWorker(threading.Thread):
             log.warning("Cek keyboard game gagal: %s", e)
         try:
             self.bot.on_resume()
-            if self.bot.acfg.get("enabled", True):
-                self.bot.mark_home()            # first start: remember the hunting spot (kept on resume)
+            # first start: remember the hunting spot (kept on resume). Always, also with "hunt around the spot"
+            # off: after dying in the safe zone the bot walks back to it
+            if not self.bot.mark_home():
+                log.info("Koordinat belum terbaca -> titik berburu dicatat begitu koordinat terbaca.")
         except Exception as e:
             log.warning("Titik berburu belum bisa dicatat: %s", e)
         self._set_running(True)
@@ -307,7 +314,7 @@ class BotWorker(threading.Thread):
 
     _SECTIONS = (("skills", "skill"), ("buffs", "buff"), ("buff_options", "buff (F1)"), ("potions", "potion"),
                  ("hunt_area", "area berburu"), ("targeting", "target / anti-nyangkut"), ("timing", "jeda"),
-                 ("rest", "istirahat"), ("death", "saat mati"))
+                 ("death", "saat mati"), ("break", "jeda berkala"), ("camera", "putar kamera"))
 
     def _cmd_apply_config(self, cfg, quiet=False):
         old, self.cfg = self.cfg, cfg

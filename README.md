@@ -9,15 +9,13 @@ Bot hunting untuk Odyssey Luna (https://play.odysseyluna.com/) dengan tampilan a
 - **Pelacak EXP**: baca bar EXP → tampil EXP/jam & perkiraan waktu naik level (naik level ikut terhitung).
 - **Anti-nyangkut pintar**: ganti target kalau HP monster tidak berkurang (terhalang), dan saat jalan-jalan
   bot mengecek karakter benar-benar bergerak; kalau tidak, coba arah lain.
-- **Istirahat otomatis**: kalau potion MP habis & MP hampir kosong, bot menjauh beberapa langkah dari monster,
-  duduk sampai MP penuh, lalu berdiri & jalan balik ke spot berburu. Isi **Tombol duduk** di tab Pengaturan.
 - **Bisa jalan di belakang**: bot punya jendela Chrome sendiri yang boleh di-minimize.
   Chrome Anda yang biasa tetap bebas dipakai.
 - Preview game, status HP/MP, jumlah kill, potion, dan waktu berburu.
 - **Kalau mati** (pilih di Pengaturan):
   - **Here!**: bangkit di tempat, lalu lanjut berburu.
-  - **Safe zone**: bangkit di safe zone, duduk (Ctrl+8) sampai HP & MP penuh, lalu jalan balik ke
-    koordinat tempat mati (dibaca dari pojok kanan atas) dan lanjut berburu.
+  - **Safe zone** (bawaan): klik Safe zone lalu Yes di dialog konfirmasi, tunggu sampai HP & MP penuh, pasang
+    semua buff, lalu jalan balik ke titik awal berburu (lewat world map) dan lanjut berburu.
   - **Berhenti**: bot berhenti.
 - **Captcha otomatis (tanpa AI, tanpa internet)**: kalau jendela "Verify Captcha" muncul, muncul **notifikasi Windows**
   dan jendela bot dibawa ke depan. Angkanya dibaca dua cara yang dibandingkan per angka: contoh gambar angka 0-9

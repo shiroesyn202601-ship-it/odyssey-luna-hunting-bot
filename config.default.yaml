@@ -13,7 +13,7 @@ skills:
 - {enabled: true, key: '2', cooldown: 10.0, cast_time: 1.0}
 - {enabled: true, key: '1', cooldown: 1.2, cast_time: 1.0}
 buffs: []   # contoh: - {enabled: true, key: '5', interval: 600, cast_time: 1.5}  (interval dalam detik)
-hunt_area: {enabled: true, radius: 30}   # berburu di sekitar titik saat Mulai pertama kali; balik ke sana kalau monster habis
+hunt_area: {enabled: true, radius: 30}   # berburu di sekitar titik saat Mulai; lewat radius -> monster dihabisi, lalu langsung balik ke titik
 buff_options: {pre_key: F1, pre_delay: 0.2}   # tekan F1 (pilih diri sendiri) dulu, jeda 0.2 dtk, baru tombol buff
 targeting:
   mode: key
@@ -36,13 +36,10 @@ death:
   action: here              # here = bangkit di tempat | safe = safe zone, duduk, jalan balik | stop = berhenti
   return_tolerance: 4       # jarak (koordinat map) dianggap sudah sampai di tempat mati
   nav_max_minutes: 6.0
-rest:                       # MP & potion MP habis -> cari tempat aman dekat spot, duduk sampai MP penuh
+break:                      # tiap N menit berburu: balik ke titik awal, jeda M menit di sana, lalu lanjut
   enabled: true
-  sit_key: C+8              # tombol duduk/berdiri di game (Ctrl+8)
-  below: 0.15               # mulai istirahat kalau MP di bawah ini
-  until: 0.95               # berdiri lagi kalau MP sudah segini
-  walk_steps: 2             # jauh jalan dari spot (x jarak jalan-jalan)
-  max_minutes: 5.0
+  every_minutes: 30
+  minutes: 2
 camera:                     # sesekali tahan klik kanan + geser mouse = putar kamera (acak)
   enabled: true
   every_min: 20             # jeda antar putar kamera: acak antara every_min..every_max detik

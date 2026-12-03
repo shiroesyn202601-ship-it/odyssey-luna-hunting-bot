@@ -22,3 +22,5 @@ avoid-*.yaml
 calib/
 captcha-log/
 backup-build-*/
+karakter/
+.last_backup

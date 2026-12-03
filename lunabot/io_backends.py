@@ -211,11 +211,21 @@ class BrowserIO:
         crop = frame[y0:y1, x0:x1]
         return cv2.resize(crop, (gw, gh), interpolation=cv2.INTER_LINEAR) if crop.shape[1::-1] != (gw, gh) else crop
 
+    _fast_png = True
+
     def grab(self) -> np.ndarray:
         # Chrome sometimes answers "Internal error" for a moment (busy GPU, window being restored): retry
         for attempt in range(6):
             try:
-                data = self.cdp.send("Page.captureScreenshot", {"format": "png"})["data"]
+                # optimizeForSpeed: much faster PNG encoding (same pixels); older Chrome rejects it -> without
+                opts = {"format": "png", "optimizeForSpeed": True} if self._fast_png else {"format": "png"}
+                try:
+                    data = self.cdp.send("Page.captureScreenshot", opts)["data"]
+                except Exception:
+                    if not self._fast_png:
+                        raise
+                    self._fast_png = False
+                    data = self.cdp.send("Page.captureScreenshot", {"format": "png"})["data"]
                 frame = cv2.imdecode(np.frombuffer(base64.b64decode(data), np.uint8), cv2.IMREAD_COLOR)
                 return self._game_picture(frame)
             except Exception as e:

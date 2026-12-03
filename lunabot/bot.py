@@ -16,14 +16,7 @@ log = logging.getLogger("lunabot")
 
 PREVIEW_INTERVAL = 0.12           # seconds between live-preview grabs while the bot waits
 
-REST_DEFAULTS = {
-    "enabled": True,
-    "sit_key": "C+8",           # sit/stand toggle key in the game (Ctrl+8)
-    "below": 0.15,              # start resting when MP < this and MP potions are gone
-    "until": 0.95,              # stand up again at this MP
-    "walk_steps": 2,            # steps (of roam_radius) to walk away from the hunting spot
-    "max_minutes": 5.0,         # never sit longer than this
-    "confirm_seconds": 25.0,    # HP/MP must start rising within this time, else press sit again once
+REST_DEFAULTS = {                # (no resting by sitting any more: sitting doesn't regenerate faster in this game)
     "potion_fail_count": 4,     # potion presses without the bar rising -> "potion empty"
     "potion_recheck": 120.0,    # while "empty", still try one potion every N seconds (restocked?)
 }
@@ -35,10 +28,19 @@ AREA_DEFAULTS = {
     "max_minutes": 3,           # give up walking back after this long (try again a minute later)
 }
 DEATH_DEFAULTS = {
-    "action": "here",           # here = resurrect on the spot | safe = safe zone, sit, walk back | stop
+    "action": "safe",           # here = resurrect on the spot | safe = safe zone, sit, buff, walk back | stop
     "return_tolerance": 4,      # map units: close enough to the death spot
     "nav_max_minutes": 6.0,     # give up walking back after this long (then hunt where it is)
+    "full": 0.98,               # safe zone: wait (standing) until HP and MP are this full
+    "wait_max_minutes": 10.0,   # ... but never longer than this
 }
+BREAK_DEFAULTS = {
+    "enabled": True,            # every N minutes of hunting: back to the spot, pause there, then hunt again
+    "every_minutes": 30.0,
+    "minutes": 2.0,             # how long the pause lasts
+}
+
+
 class _PlayerMouse(Exception):
     """The player moved the mouse over the game while the bot was turning the camera."""
 
@@ -61,9 +63,9 @@ HIT_WINDOW = 3.0        # s: HP compared with the highest HP of this long ago ..
 HIT_DROP = 0.008        # ... lower by this much (about 1 px of the HP bar) = the character got hit
 SAFE_AFTER_HIT = 6.0    # s without a hit before walking back to the spot
 LOST_TARGET_HP = 0.5   # target gone while the monster still had this much HP -> lost, not killed
-HOME_QUIET = 4.0       # s without any target (and Tab finding nothing) before walking back to the spot
+HOME_QUIET = 1.5       # s without any target before walking back to the spot (target bar may flicker)
+ROAM_SHARE = 0.6       # no monster: walk to a random point this far (x the area limit) around the spot at most
 LOST_GRACE = 8.0       # s after a target was lost with HP left: look for it again (Tab), never walk back
-FAR_LEASH = 2.0        # farther than this x the area limit: walk back before looking for new monsters
 POTION_CONFIRM = 3.5   # after a potion, wait (max) this long for the bar to go up before another one
 
 
@@ -123,6 +125,9 @@ class HuntingBot:
         self.blocked_angles = []
         self.rcfg = {**REST_DEFAULTS, **(cfg.get("rest") or {})}
         self.ccfg = {**CAMERA_DEFAULTS, **(cfg.get("camera") or {})}
+        self.bcfg = {**BREAK_DEFAULTS, **(cfg.get("break") or {})}
+        self.brk = getattr(self, "brk", None)                   # periodic pause: None | {"phase": "home" / "pause"}
+        self._break_next = getattr(self, "_break_next", None)
         self._camera_at = getattr(self, "_camera_at", None)     # next camera turn (kept across saves)
         self.camera_hold_until = getattr(self, "camera_hold_until", 0.0)   # player using the mouse (set by the app)
         # potion stock guess: a potion that doesn't raise the bar several times in a row = empty
@@ -402,33 +407,74 @@ class HuntingBot:
     def _action_done(self):
         self._next_action_at = time.time() + float(self.cfg["timing"].get("action_gap", 0.3))
 
-    def handle_buffs(self):
+    def handle_buffs(self, fighting=False):
         """Cast each buff every `interval` seconds, independent of the attack rotation. When a buff and a
-        skill are due at the same moment the buff goes first; several due buffs go one per tick."""
+        skill are due at the same moment the buff goes first; several due buffs go one per tick.
+        fighting = a monster is targeted: a buff with a pre key (F1 = select yourself) would drop that target
+        and Tab afterwards picks the nearest monster, maybe another one -> such buffs wait until it is dead."""
         now = time.time()
+        bo = self.cfg.get("buff_options") or {}
+        pre = str(bo.get("pre_key", "F1") or "").strip()
+        if fighting:                    # buffs only before a fight / after a kill, never in the middle of one
+            if any(now >= t for t in self.buff_ready_at) and not getattr(self, "_buff_wait_logged", False):
+                self._buff_wait_logged = True
+                log.info("Buff ditunda: monster yang diserang dibunuh dulu")
+            return False
+        self._buff_wait_logged = False
         for i, b in enumerate(self.buffs):
             if now >= self.buff_ready_at[i]:
                 self._wait_action_gap()
                 now = time.time()
-                bo = self.cfg.get("buff_options") or {}
-                pre = str(bo.get("pre_key", "F1") or "").strip()
                 if pre:                 # e.g. F1 = select yourself first, so the buff lands on you
                     self.press(pre, "Pilih diri sendiri (untuk buff)")
                     time.sleep(float(bo.get("pre_delay", 0.2)))
-                log.info("Buff [%s]%s (tiap %.0f menit)", b["key"], f" setelah [{pre}]" if pre else "",
-                         float(b.get("interval", 300)) / 60)
+                iv = float(b.get("interval", 300))
+                log.info("Buff [%s]%s (tiap %s)", b["key"], f" setelah [{pre}]" if pre else "",
+                         f"{iv / 60:.0f} menit" if iv >= 60 else f"{iv:.0f} dtk")
                 self.press(b["key"], "Buff")
                 self._skill_at = time.time()
                 self.buff_ready_at[i] = now + float(b.get("interval", 300))
                 self.stats["buffs"] += 1
                 self._sleep(float(b.get("cast_time", 1.0)))
-                if pre:                 # the pre key took the target away: pick a monster again
-                    self.reset_fight()
-                    self.press(self.tcfg.get("target_key") or "tab", "Cari monster lagi")
-                    time.sleep(0.3)
+                if pre:                 # the pre key selected the character itself: let go of that (no Tab here:
+                    self.reset_fight()  # which monster comes next is decided by the hunting rules)
+                    if self.has_target(self.grab()):
+                        self.press(self.tcfg.get("clear_target_key") or "esc", "Lepas pilihan diri sendiri")
+                        time.sleep(0.2)
                 self._action_done()
                 return True             # one buff per tick, so potions are still checked in between
         return False
+
+    def _engage(self):
+        """A monster was just picked (acquire_target): attack it at once, in the same tick. Waiting for the
+        next tick first (tick pause + screenshot + all checks again) made a visible gap between Tab and the hit."""
+        f = self.last_frame
+        if f is None or not self.has_target(f) or self.death or self.rest:
+            return
+        now = time.time()
+        self._target_seen_at = now
+        self.target_since = self.target_since or now
+        self.stats["target"] = True
+        if not self.was_targeting:
+            self._fight_line, self._fight_frame = self._target_line(f), f
+        self.was_targeting = True
+        self._last_thp = self.target_hp(f)
+        self.use_skill()
+
+    def _cast_wait(self, dur):
+        """Wait the cast time, but look at the target bar meanwhile: the monster dead (bar gone) -> stop waiting,
+        the next monster is looked for at once (it waited the whole cast + gap first, a visible pause)."""
+        end = time.time() + max(0.0, dur + random.uniform(0, self.cfg["timing"].get("humanize", 0)))
+        while True:
+            left = end - time.time()
+            if left <= 0:
+                return
+            if left < 0.15:
+                time.sleep(left)
+                return
+            time.sleep(0.1)
+            if not self.has_target(self.grab()):
+                return
 
     def use_skill(self):
         """The first ready skill from the top of the list (priority); the others wait their turn."""
@@ -439,8 +485,11 @@ class HuntingBot:
                 self.press(s["key"], "Serang monster (skill)")
                 self._skill_at = time.time()
                 self.skill_ready_at[i] = time.time() + float(s.get("cooldown", 1.0))
-                self._sleep(float(s.get("cast_time", 0.5)))
-                self._action_done()
+                cast = float(s.get("cast_time", 0.5))
+                self._cast_wait(cast)
+                # the next skill still waits for this cast (+ gap), even when the wait ended early (monster dead)
+                self._next_action_at = max(time.time(), self._skill_at + cast) + \
+                    float(self.cfg["timing"].get("action_gap", 0.3))
                 return
         self._sleep(0.2)
 
@@ -529,9 +578,10 @@ class HuntingBot:
 
     def _remember_bad_target(self, frame, mp=None):
         """A target got stuck: avoid every monster with that name from now on (saved, also after a restart).
-        Not when MP is (almost) empty: then the skill simply didn't come out, the monster itself was fine."""
+        Not when MP is (almost) empty: then the skill simply didn't come out, the monster itself was fine.
+        True when it is on the avoid list now (only then may the bot let go of it)."""
         if mp is not None and mp < 0.10:
-            return
+            return False
         line = self._target_line(frame)
         kills = avoid.store.kills(line)
         if kills >= avoid.KILLED_OK:
@@ -540,15 +590,16 @@ class HuntingBot:
             log.info("Monster macet: %s, tapi sudah %d kali berhasil dibunuh -> anomali (terhalang sesaat?), "
                      "TIDAK dimasukkan ke daftar hindari", label, kills)
             self._note("ℹ", f"{label} macet sekali, biasanya bisa dibunuh -> tidak dihindari")
-            return
+            return False
         res = self.avoid_target(frame, "auto")
         if not res:
-            return
+            return False
         e, new = res
         label = _label(e["level"], e["name"])
         log.info("Monster macet -> %s disimpan di daftar hindari%s (hapus di Pengaturan > Hindari)",
                  label, " (" + e["map"] + ")" if e["map"] else "")
         self._note("⛔", f"Hindari {label}" + (" (disimpan)" if new else ""))
+        return True
 
     def _is_bad_target(self, frame):
         """True when the picked target has the name of a monster on the avoid list."""
@@ -557,15 +608,10 @@ class HuntingBot:
         e = avoid.store.find(self._target_line(frame))
         if e is None:
             return False
-        if not e.get("checked", True):
-            # saved before kills were counted: maybe a normal monster that got stuck once. Fight it: killed ->
-            # it comes off the list, stuck again -> it stays (checked)
-            seen = self.__dict__.setdefault("_recheck_logged", set())
-            if e["id"] not in seen:
-                seen.add(e["id"])
-                log.info("%s ada di daftar hindari (lama, belum pasti) -> dicoba sekali lagi",
-                         _label(e["level"], e["name"]))
-            return False
+        seen = self.__dict__.setdefault("_avoid_logged", set())
+        if e["id"] not in seen:
+            seen.add(e["id"])
+            log.info("%s ada di daftar hindari -> tidak diserang, cari monster lain", _label(e["level"], e["name"]))
         tried = self.__dict__.setdefault("_label_tried", set())
         if (not e["map"] or not e["level"] or not e["name"]) and e["id"] not in tried:
             tried.add(e["id"])                  # saved without text (OCR failed then): fill it in now, once
@@ -578,14 +624,17 @@ class HuntingBot:
     def acquire_target(self, frame) -> bool:
         if self.tcfg.get("target_key"):
             self.press(self.tcfg["target_key"], "Cari monster terdekat")
-            self._sleep(0.3)
+            time.sleep(0.1)                     # the target bar shows almost at once: look early, once more later
             f = self.grab()
+            if not self.has_target(f):
+                time.sleep(0.15)
+                f = self.grab()
             if self.has_target(f):
                 for _ in range(3):                  # the stuck one again? Tab once more for the next monster
                     if not self._is_bad_target(f):
                         return True
                     self.press(self.tcfg["target_key"], "Monster yang macet tadi -> cari yang lain")
-                    self._sleep(0.3)
+                    time.sleep(0.2)
                     f = self.grab()
                     if not self.has_target(f):
                         break
@@ -608,8 +657,28 @@ class HuntingBot:
         return False
 
     def roam(self, frame, reason="Tidak ada monster, jalan-jalan sebentar"):
-        """Walk somewhere nearby. With anti-stuck on, check the screen actually moved;
-        if not (wall, fence, cliff), remember that direction and try a different one."""
+        """Walk somewhere nearby. Hunting around the spot: to a random point INSIDE the area (world map),
+        never just any direction (that walked the character away step by step). Otherwise one ground click;
+        with anti-stuck on, check the screen actually moved; if not (wall, fence, cliff), try another direction."""
+        now = time.time()
+        if self._anchored(now) and self.coords(frame) is not None:
+            r = self.acfg["radius"] * ROAM_SHARE
+            hx, hy = self.home["pos"]
+            cur = self.coords(frame)
+            best = None
+            for _ in range(12):             # a place inside the area, away from where it stands (new monsters)
+                ang, dist = random.uniform(0, 2 * math.pi), random.uniform(r * 0.4, r)
+                g = (int(round(hx + dist * math.cos(ang))), int(round(hy + dist * math.sin(ang))))
+                far = math.hypot(g[0] - cur[0], g[1] - cur[1])
+                if best is None or far > best[0]:
+                    best = (far, g)
+                if far >= max(10, r * 0.6):
+                    break
+            goal = best[1]
+            self.doing("cari monster di dalam area berburu")
+            self._start_homing(now, f"{reason} -> geser ke {goal} (masih di dalam area titik {tuple(self.home['pos'])})",
+                               goal=goal, until=3, roam=True, purpose="Geser tempat cari monster")
+            return
         smart = self.tcfg.get("anti_stuck", True)
         log.info(reason)
         self.doing("cari monster di tempat lain" if reason.startswith("Tidak ada") else "ganti tempat (target macet)")
@@ -656,144 +725,45 @@ class HuntingBot:
         self._sleep(1.5)
         return x - cx, y - cy
 
-    def _away_angle(self, frame):
-        """Direction away from visible monsters (needs monster colors), else a free random direction."""
-        if self.tcfg.get("monster_colors") and self.tcfg.get("mode") in ("color", "both"):
-            cx, cy = self.char_pos(frame)
-            hits = vision.find_color_blobs(frame, self.tcfg["monster_colors"],
-                                           exclude_regions=self.tcfg.get("exclude_regions") or [],
-                                           **self.tcfg.get("monster_blob", {}))
-            if hits:
-                dx = sum(cx - x for x, _, _ in hits)
-                dy = sum(cy - y for _, y, _ in hits)
-                if abs(dx) + abs(dy) > 1:
-                    ang = math.atan2(dy, dx) + random.uniform(-0.4, 0.4)
-                    if all(abs((ang - b + math.pi) % (2 * math.pi) - math.pi) > math.pi / 3
-                           for b in self.blocked_angles):
-                        return ang
-        return self._pick_angle()
-
-    # ---------- rest (MP & potion empty -> sit somewhere quiet nearby) ----------
-    def _should_rest(self, mp, now):
-        rc = self.rcfg
-        if not rc["enabled"] or mp is None or now < self.rest_block_until:
-            return False
-        p = (self.cfg.get("potions") or {}).get("mp") or {}
-        no_potion = self.pot_empty["mp"] or not (p.get("enabled", True) and p.get("key"))
-        if not (no_potion and mp < rc["below"]):
-            return False
-        if not rc.get("sit_key"):
-            log.warning("MP & potion habis, tapi 'Tombol duduk' belum diisi di Pengaturan -> tidak bisa istirahat.")
-            self.rest_block_until = now + 120
-            return False
-        return True
-
-    def _start_rest(self, mp):
-        log.warning("MP %.0f%% & potion MP habis -> cari tempat aman untuk duduk", mp * 100)
-        self.doing("cari tempat aman untuk istirahat")
-        self.press(self.tcfg.get("clear_target_key") or "esc", "Lepas target, mau istirahat")
-        self.reset_fight()
-        self.stats["rests"] += 1
-        self.rest = {"phase": "go", "path": [], "tries": 0, "checks": 0, "started": time.time()}
-
-    def _sit(self, rs, hp, mp, now):
-        rc = self.rcfg
-        log.info("Duduk [%s] sampai %s %.0f%%", rc["sit_key"], "HP & MP" if rs.get("need_hp") else "MP",
-                 rc["until"] * 100)
-        self.press(rc["sit_key"], "Duduk sampai MP penuh")
-        rs.update(phase="sit", sit_at=now, sit_start=now, mp_ref=mp, hp_ref=hp, hp_ref0=hp,
-                  sitting=False, sit_presses=1)
-
-    def _fight_back(self):
-        rs, self.rest = self.rest, None
-        if rs.get("phase") == "sit" and rs.get("sitting") and self.rcfg.get("sit_key"):
-            self.press(self.rcfg["sit_key"], "Berdiri (diserang)")
-            self._sleep(0.5)
-        log.warning("Diserang saat MP habis -> tetap serang (serangan biasa tanpa MP), istirahat nanti")
-        self.doing("Lawan monster yang menyerang (MP habis)")
-        self.reset_fight()
-        self.press(self.tcfg.get("target_key") or "tab", "Pilih monster yang menyerang")
-        self._sleep(0.3)
-
+    # ---------- after dying in the safe zone: wait until full -> buffs -> walk back ----------
+    # (no "rest by sitting": sitting doesn't make HP / MP come back faster in this game)
     def _end_rest(self, msg):
         log.info(msg)
         self.rest = None
         self.reset_fight()
 
     def _rest_step(self, frame, hp, mp, now):
-        """One tick of resting: go (walk away) -> check (any monster here?) -> sit -> back."""
-        rs, rc = self.rest, self.rcfg
-        if rs["phase"] == "go":
-            ang = self._away_angle(frame)
-            moved, _ = self._walk(frame, ang)
-            rs["tries"] += 1
-            if moved is not False:
-                rs["path"].append(ang)                     # remembered to walk back later
-            if len(rs["path"]) >= rs.get("goal", rc["walk_steps"]) or rs["tries"] >= rc["walk_steps"] + 3:
-                rs["phase"] = "check"
-            return True
-
-        if rs["phase"] == "check":
-            key = self.tcfg.get("target_key")
-            if key and rs["checks"] < 2:
-                self.press(key, "Cek monster dekat tempat istirahat")
-                self._sleep(0.4)
-                if self.has_target(self.grab()):
-                    self.press(self.tcfg.get("clear_target_key") or "esc", "Lepas target")
-                    rs["checks"] += 1
-                    rs.update(phase="go", tries=0, goal=len(rs["path"]) + 1)
-                    log.info("Masih ada monster di dekat sini -> geser sedikit lagi")
-                    return True
-            self._sit(rs, hp, mp, now)
-            return True
-
-        if rs["phase"] == "sit":
-            if hp is not None and rs["hp_ref"] is not None:
-                if hp < rs["hp_ref"] - 0.05:
-                    if rs["sitting"]:
-                        self.press(rc["sit_key"], "Berdiri (diserang)")
-                    self.rest_block_until = now + 30
-                    self._end_rest("Diserang saat duduk -> berdiri & lawan dulu")
-                    return True
-                rs["hp_ref"] = max(rs["hp_ref"], hp)
-            if not rs["sitting"] and (_rose(mp, rs["mp_ref"], 0.01) or (rs.get("need_hp") and _rose(hp, rs["hp_ref0"], 0.01))):
-                rs["sitting"] = True
-            if not rs["sitting"] and now - rs["sit_at"] > rc["confirm_seconds"]:
-                if rs["sit_presses"] < 2:
-                    log.info("HP/MP belum naik -> tekan tombol duduk lagi")
-                    self.press(rc["sit_key"], "Duduk lagi")
-                    rs.update(sit_at=now, mp_ref=mp, hp_ref0=hp, sit_presses=2)
-                elif rs["sit_presses"] == 2:
-                    log.warning("HP/MP tidak naik setelah duduk. Cek 'Tombol duduk' di Pengaturan. Tetap menunggu.")
-                    rs["sit_presses"] = 3
-            full = mp is not None and mp >= rc["until"]
-            if rs.get("need_hp"):
-                full = full and hp is not None and hp >= rc["until"]
-            if full or now - rs["sit_start"] > rc["max_minutes"] * 60:
-                if rs["sitting"]:
-                    self.press(rc["sit_key"], "Berdiri, MP sudah penuh")
-                    self._sleep(0.8)
-                log.info("HP %s, MP %s -> berdiri", _pct(hp), _pct(mp))
-                if rs.get("goto"):
-                    log.info("Jalan balik ke tempat mati %s", rs["goto"])
-                    rs.update(phase="nav", nav_start=now, nav_fail=0, stuck=0)
-                else:
-                    log.info("Kembali ke spot berburu")
-                    rs["phase"] = "back"
+        """One tick of the recovery after dying: fill (stand and wait until HP & MP are full) -> buff -> nav."""
+        rs = self.rest
+        if rs["phase"] == "fill":
+            self.doing("Tunggu HP & MP penuh (safe zone)")
+            if hp is not None and rs.get("hp_ref") is not None and hp < rs["hp_ref"] - 0.05:
+                self._end_rest("Diserang saat menunggu HP/MP penuh -> lawan dulu")
+                return True
+            if hp is not None:
+                rs["hp_ref"] = max(rs.get("hp_ref") or 0.0, hp)
+            until = rs.get("until", 0.98)
+            full = mp is not None and mp >= until and hp is not None and hp >= until
+            if full or now - rs["fill_start"] > rs.get("max_minutes", 10.0) * 60:
+                log.info("HP %s, MP %s%s -> pasang buff", _pct(hp), _pct(mp), "" if full else " (waktu tunggu habis)")
+                rs["phase"] = "buff"
             self._sleep(0.5)
             return True
 
-        if rs["phase"] == "nav":
-            return self._nav_step(frame, rs, now)
-
-        # back: retrace the steps in reverse
-        if rs["path"]:
-            ang = rs["path"].pop() + math.pi
-            self._walk(frame, ang)
+        if rs["phase"] == "buff":
+            # the buffs are gone after dying: cast every one (one per tick) before walking back
+            self.doing("Pasang buff setelah bangkit")
+            if self.buffs and self.handle_buffs():
+                return True
+            if rs.get("goto"):
+                log.info("HP & MP penuh, buff terpasang -> jalan balik ke %s %s", rs.get("goto_name", "tempat mati"),
+                         rs["goto"])
+                rs.update(phase="nav", nav_start=now, nav_fail=0, stuck=0)
+            else:
+                self._end_rest("HP & MP penuh, buff terpasang -> berburu di sini")
             return True
-        self.rest_block_until = now + 20
-        self._end_rest("Lanjut berburu")
-        return True
+
+        return self._nav_step(frame, rs, now)
 
     # ---------- death: resurrect "Here!" or "Safe zone" ----------
     def coords(self, frame):
@@ -820,19 +790,50 @@ class HuntingBot:
         self.reset_fight()
         self.death = {"phase": "dialog", "since": now, "clicks": 0, "spot": spot, "map": sig}
 
+    def _resurrect_yes(self, frame):
+        """Centre of the Yes button of "You will be resurrected after moved to safe place. Yes / No", or None.
+        Found by its picture: that dialog also has two equal blue buttons, and the right one there is No."""
+        from . import autologin
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        h, w = gray.shape[:2]
+        try:
+            yes = autologin.find(gray, "yes", (w // 5, h // 5, w * 4 // 5, h * 9 // 10))
+        except FileNotFoundError:
+            return None
+        return autologin.center("yes", yes) if yes is not None else None
+
     def _death_step(self, frame, hp, now):
         d = self.death
+        if d["phase"] in ("dialog", "wait"):
+            # both choices ask once more: Safe zone "You will be resurrected after moved to safe place" and Here!
+            # "[Warning] If you resurrect at the same location ... experience losses" -> Yes
+            yes = self._resurrect_yes(frame)
+            if yes is not None and now - d.get("yes_at", 0.0) > 2.5:
+                where = "Safe zone" if self.dcfg["action"] == "safe" else "Here!"
+                log.info("Konfirmasi bangkit (%s) -> klik Yes", where)
+                self.click(int(yes[0]), int(yes[1]), f"Bangkit {where} (Yes)")
+                d.update(phase="wait", clicked_at=now, yes_at=now)
+                self._sleep(1.0)
+                return True
         if d["phase"] == "dialog":
+            if now - d.get("safe_at", 0.0) < 3:
+                self._sleep(0.5)                # just clicked Here! / Safe zone: its Yes / No comes next
+                return True
             btns = vision.find_dialog_buttons(frame)
             if btns:
                 here, safe = btns
                 pt = here if self.dcfg["action"] == "here" else safe
                 log.info("Klik '%s'", "Here!" if pt is here else "Safe zone")
                 self.click(int(pt[0]), int(pt[1]), "Bangkit (" + ("Here!" if pt is here else "Safe zone") + ")")
-                d.update(phase="wait", clicked_at=now, clicks=d["clicks"] + 1)
+                # stay here: the Yes of the next dialog is clicked above
+                d.update(safe_at=now, since=now, clicks=d["clicks"] + 1)
+                if d["clicks"] > 4:
+                    log.error("Dialog konfirmasi bangkit (Yes) tidak muncul -> bot berhenti.")
+                    self.death = None
+                    return False
             elif hp is not None and hp > 0.02 and now - d["since"] > 2:
                 d.update(phase="wait", clicked_at=now)          # already alive (dialog gone)
-            elif now - d["since"] > 20:
+            elif now - d["since"] > 45:
                 log.error("Dialog 'Here! / Safe zone' tidak ketemu -> bot berhenti.")
                 self.death = None
                 return False
@@ -843,7 +844,7 @@ class HuntingBot:
         if hp is not None and hp > 0.02:
             self._resurrected(frame, hp, now)
             return True
-        if now - d["clicked_at"] > 10:
+        if now - d["clicked_at"] > (20 if self.dcfg["action"] == "safe" else 10):
             if d["clicks"] >= 3:
                 log.error("Gagal bangkit setelah 3 kali klik -> bot berhenti.")
                 self.death = None
@@ -861,23 +862,26 @@ class HuntingBot:
             log.info("Bangkit di tempat -> lanjut berburu")
             return
         self._sleep(2.0)                                        # let the safe zone load
-        if not self.rcfg.get("sit_key"):
-            log.warning("Bangkit di Safe zone, tapi 'Tombol duduk' kosong -> langsung jalan balik.")
-        _, mp = self.read_bars(self.grab())
-        rs = {"phase": "sit", "path": [], "need_hp": True, "goto": d["spot"], "map": d["map"],
-              "started": now}
-        if d["spot"] is None:
-            log.warning("Koordinat tempat mati tidak terbaca -> setelah penuh, berburu di sekitar Safe zone.")
-        self.rest = rs
-        if self.rcfg.get("sit_key"):
-            self._sit(rs, hp, mp, now)
+        # back to the hunting spot (where the bot was started), else to the place of death
+        if self.home:
+            goto, sig, name = tuple(self.home["pos"]), self.home["map"], "titik berburu"
         else:
-            rs.update(phase="nav" if d["spot"] else "back", nav_start=now, nav_fail=0, stuck=0)
+            goto, sig, name = d["spot"], d["map"], "tempat mati"
+        self.rest = {"phase": "fill", "fill_start": now,
+                     "purpose": "Kembali ke " + ("titik awal" if self.home else "tempat mati") + " (setelah mati)", "hp_ref": hp, "goto": goto, "map": sig, "goto_name": name,
+                     "started": now, "until": float(self.dcfg.get("full", 0.98)),
+                     "max_minutes": float(self.dcfg.get("wait_max_minutes", 10.0))}
+        log.info("Bangkit di Safe zone -> tunggu HP & MP penuh, pasang buff, lalu balik ke %s %s", name, goto or "?")
+        if goto is None:
+            log.warning("Koordinat tidak pernah terbaca (titik berburu belum tercatat) -> setelah penuh, berburu "
+                        "di sekitar Safe zone.")
 
     def _nav_step(self, frame, rs, now):
         """Walk back to the place of death (rs['goto']) after resting in the safe zone."""
-        self.doing("jalan balik ke tempat mati")
-        res = self._nav_move(frame, rs, rs["goto"], self.dcfg["return_tolerance"], now)
+        home = rs.get("goto_name") == "titik berburu"
+        self.doing("jalan balik ke " + rs.get("goto_name", "tempat mati"))
+        res = self._nav_move(frame, rs, rs["goto"],
+                             self.acfg["tolerance"] if home else self.dcfg["return_tolerance"], now)
         if res == "nocoords":
             self._end_rest("Koordinat tidak terbaca -> berburu di sini saja")
         elif res == "othermap":
@@ -885,7 +889,7 @@ class HuntingBot:
             self.rest = None
             return False
         elif res == "arrived":
-            self._end_rest(f"Sampai di tempat mati {rs['cur']} -> lanjut berburu")
+            self._end_rest(f"Sampai di {rs.get('goto_name', 'tempat mati')} {rs['cur']} -> lanjut berburu")
         elif res == "timeout":
             self._end_rest(f"Belum sampai setelah {self.dcfg['nav_max_minutes']:.0f} menit "
                            f"(sisa jarak {rs['dist']:.0f}) -> berburu di sini")
@@ -893,6 +897,7 @@ class HuntingBot:
 
     # ---------- walking with the world map (W): the game walks there itself, around walls ----------
     MAP_KEY = "w"
+    MAP_NEAR = 6                    # this close = "there": a world-map click can't place the character finer
     MAP_TRIES = 5                   # map clicks without getting closer -> walk with ground clicks instead
 
     @staticmethod
@@ -960,15 +965,16 @@ class HuntingBot:
     def _map_walk(self, cur, goal, st):
         """Open the world map, click the goal on it, close it. The game walks there by itself (also with the
         map closed) and finds the way around houses and walls. True when the click was made."""
+        purpose = st.get("purpose", "Jalan")
         if not self._map_open(self.grab()):
-            self.press(self.MAP_KEY, "Buka world map")
+            self.press(self.MAP_KEY, f"Buka world map ({purpose})")
             self._sleep(0.9)
         f = self.grab()
         is_open = self._map_open(f)
         mk = self._map_marker(f) if is_open else None
         if mk is None:
             if is_open:                 # map open, but no arrow on it: close it again
-                self.press(self.MAP_KEY, "Tutup world map")
+                self.press(self.MAP_KEY, f"Tutup world map ({purpose})")
                 self._sleep(0.3)
             return False
         now_c = self.coords(f) or cur
@@ -985,16 +991,18 @@ class HuntingBot:
         gx, gy = goal[0] + ox, goal[1] + oy
         tx, ty = mk[0] + (gx - now_c[0]) * k, mk[1] - (gy - now_c[1]) * k   # map y grows upward
         x0, y0, x1, y1 = self._map_area(f)
-        tx = min(max(tx, x0 + 4), x1 - 4)       # goal beyond the picture: go as far as the edge first
-        ty = min(max(ty, y0 + 4), y1 - 4)
-        self.click(int(round(tx)), int(round(ty)), "Klik di world map: jalan ke %s,%s" % tuple(goal))
+        cx, cy = min(max(tx, x0 + 4), x1 - 4), min(max(ty, y0 + 4), y1 - 4)
+        edge = (cx, cy) != (tx, ty)             # goal beyond the picture: go as far as the edge first
+        tx, ty = cx, cy
+        self.click(int(round(tx)), int(round(ty)), "%s: klik map -> %s,%s%s" % (
+            purpose, goal[0], goal[1], " (tepi map dulu, terlalu jauh)" if edge else ""))
         self._sleep(0.4)
-        self.press(self.MAP_KEY, "Tutup world map")
+        self.press(self.MAP_KEY, f"Tutup world map ({purpose})")
         self._sleep(0.6)
         if self._map_open(self.grab()):         # W not taken yet: W once more (never Esc: that opens the game Menu)
             self._sleep(0.6)
             if self._map_open(self.grab()):
-                self.press(self.MAP_KEY, "Tutup world map")
+                self.press(self.MAP_KEY, f"Tutup world map ({purpose})")
                 self._sleep(0.4)
         return True
 
@@ -1004,6 +1012,9 @@ class HuntingBot:
         instead when the world map doesn't work (several clicks without getting closer)."""
         if self._portal_dialog_no(frame):
             return "moving"
+        # a map click is not finer than a few units: closer than that it clicked the same point again and again
+        # (open map, click, close, ...) while the character didn't move at all
+        tolerance = max(tolerance, self.MAP_NEAR)
         if st.get("ground"):
             return self._click_move(frame, st, goal, tolerance, now, max_minutes)
         cur = self.coords(frame)
@@ -1019,7 +1030,15 @@ class HuntingBot:
             self.coord_anchor = anchor
             sig = vision.map_signature(frame, anchor)
             if sig is not None and float(abs(sig - st["map"]).mean()) > 15:
-                return "othermap"
+                # the map-name bar looks different: only "another map" when it stays so (a window being closed,
+                # a dialog, ... changed it for a moment, and the spot was switched off while still in the map)
+                st["other_since"] = st.get("other_since") or now
+                st["other_n"] = st.get("other_n", 0) + 1
+                if st["other_n"] >= 6 and now - st["other_since"] >= 3:
+                    return "othermap"
+                self._sleep(0.4)
+                return "moving"
+            st["other_since"], st["other_n"] = None, 0
         dist = math.hypot(goal[0] - cur[0], goal[1] - cur[1])
         st["cur"], st["dist"] = cur, dist
         if dist <= tolerance:
@@ -1032,6 +1051,10 @@ class HuntingBot:
             if now - st["mw_moved"] < 1.6 and now - st["mw_at"] < 90:
                 self._sleep(0.3)
                 return "moving"
+        # the game stops a step or two short of a map click: that is "there" (it opened the map a second time
+        # for the same point only to walk 1-2 more units)
+        if st.get("mw_at") and dist <= max(tolerance, 4):
+            return "arrived"
         # (re)click: first time, stopped short (crowd / monster in the way) or not walking at all
         if dist < st.get("mw_best", 1e9) - 1.5:
             st["mw_best"], st["mw_tries"] = dist, 0
@@ -1068,7 +1091,13 @@ class HuntingBot:
             self.coord_anchor = anchor
             sig = vision.map_signature(frame, anchor)
             if sig is not None and float(abs(sig - st["map"]).mean()) > 15:
-                return "othermap"
+                st["other_since"] = st.get("other_since") or now       # only when it stays different (see
+                st["other_n"] = st.get("other_n", 0) + 1                # _nav_move)
+                if st["other_n"] >= 6 and now - st["other_since"] >= 3:
+                    return "othermap"
+                self._sleep(0.4)
+                return "moving"
+            st["other_since"], st["other_n"] = None, 0
         dx, dy = goal[0] - cur[0], goal[1] - cur[1]
         dist = math.hypot(dx, dy)
         st["cur"], st["dist"] = cur, dist
@@ -1161,27 +1190,32 @@ class HuntingBot:
         return tuple(self.home["pos"])
 
     def _home_dist(self, frame):
-        cur = self.coords(frame) if self.home else None
-        if cur is None:
-            return 0.0
-        return math.hypot(cur[0] - self.home["pos"][0], cur[1] - self.home["pos"][1])
-
-    def _very_far(self, frame):
-        """Farther than the hunt-area limit from the spot."""
-        if not (self.home and self.acfg.get("enabled", True)) or time.time() < self.home_block_until:
-            return False
+        """Distance (map units) from the hunting spot, or None (no spot / coordinates not readable). Read at most
+        every 0.4 s (the coordinate reading is not free)."""
+        if not self.home:
+            return None
+        now = time.time()
+        cache = getattr(self, "_dist_cache", None)
+        if cache and now - cache[0] < 0.4:
+            return cache[1]
         cur = self.coords(frame)
-        if cur is None:
-            return False
-        dist = math.hypot(cur[0] - self.home["pos"][0], cur[1] - self.home["pos"][1])
-        if dist <= self.acfg["radius"]:
-            self._far_logged = False
-            return False
-        if not getattr(self, "_far_logged", False):
-            self._far_logged = True
-            log.info("Keluar batas area (jarak %.0f > %.0f) -> jalan balik, hanya lawan monster yang menyerang",
-                     dist, self.acfg["radius"])
-        return True
+        d = None if cur is None else math.hypot(cur[0] - self.home["pos"][0], cur[1] - self.home["pos"][1])
+        self._dist_cache = (now, d)
+        return d
+
+    def _anchored(self, now):
+        """Hunting tied to the spot where the bot was started ("Berburu di sekitar titik awal saja")."""
+        return bool(self.home and self.acfg.get("enabled", True)) and now >= self.home_block_until
+
+    def _start_homing(self, now, why, goal=None, until=None, roam=False, purpose=None):
+        """Walk (world map) to the hunting spot, or to `goal` (a random point inside the area when roaming).
+        purpose: what the walk is for, shown with every map key / click (overlay + log)."""
+        log.info(why)
+        self._dist_cache = None
+        self.homing = {"nav_start": now, "nav_fail": 0, "stuck": 0, "map": self.home["map"],
+                       "until": self.acfg["tolerance"] if until is None else until, "leash": not roam,
+                       "goal": goal, "roam": roam,
+                       "purpose": purpose or ("Geser tempat cari monster" if roam else "Kembali ke titik awal")}
 
     def on_resume(self):
         """Start after a pause: no walk / wait left over from before, and when the player moved the character
@@ -1190,7 +1224,9 @@ class HuntingBot:
         self.homing = None
         self.home_block_until = 0.0
         self._after_kill = False
-        if not self.home or not self.acfg.get("enabled", True):
+        self.brk = None                 # the periodic pause counts from (re)start
+        self._break_next = None
+        if not self.home:
             return
         frame = self.grab()
         cur = self.coords(frame)
@@ -1218,7 +1254,7 @@ class HuntingBot:
             if cur is None:
                 return False
             dist = math.hypot(cur[0] - self.home["pos"][0], cur[1] - self.home["pos"][1])
-            tol, radius = self.acfg["tolerance"], self.acfg["radius"]
+            tol, radius = max(self.acfg["tolerance"], self.MAP_NEAR), self.acfg["radius"]
             if dist > radius:
                 log.info("Terlalu jauh dari titik berburu (jarak %.0f) -> balik ke %s", dist, self.home["pos"])
                 until, leash = tol, True
@@ -1228,9 +1264,18 @@ class HuntingBot:
             else:
                 return False
             self.homing = {"nav_start": now, "nav_fail": 0, "stuck": 0, "map": self.home["map"],
-                           "until": until, "leash": leash}
-        self.doing("balik ke titik berburu %s,%s" % tuple(self.home["pos"]))
+                           "until": until, "leash": leash, "purpose": "Kembali ke titik awal"}
         home = tuple(self.home["pos"])
+        if self.homing.get("goal"):             # roaming: a random point inside the area
+            self.doing("jalan ke %s,%s (dalam area berburu)" % tuple(self.homing["goal"]))
+            res = self._nav_move(frame, self.homing, tuple(self.homing["goal"]), self.homing["until"], now, 1.0)
+            if res == "moving":
+                return True
+            self.homing = None
+            if res == "arrived":
+                log.info("Sampai di titik tujuan dalam area -> cari monster")
+            return res == "arrived"
+        self.doing("balik ke titik berburu %s,%s" % tuple(self.home["pos"]))
         goal = home
         if self.homing.get("ground"):           # world map failed: follow the way it came, backwards
             cur = self.coords(frame)
@@ -1242,15 +1287,15 @@ class HuntingBot:
             return True
         self.homing = None
         if res == "arrived":
-            log.info("Sudah dekat titik berburu %s -> cari monster", self.home["pos"])
+            log.info("Sudah di titik berburu %s -> cari monster", self.home["pos"])
         elif res == "othermap":
             log.warning("Karakter ada di map lain dari titik berburu -> fitur 'balik ke titik' dimatikan sampai "
                         "titik ditandai ulang.")
             self.home = None
             self.stats["home"] = None
         elif res == "timeout":
-            log.warning("Belum sampai ke titik berburu -> berburu di sini dulu, coba lagi nanti.")
-            self.home_block_until = now + 60
+            log.warning("Belum sampai ke titik berburu -> berburu di sini dulu, coba lagi 20 detik lagi.")
+            self.home_block_until = now + 20
         else:
             self.home_block_until = now + 10
         return False
@@ -1366,6 +1411,8 @@ class HuntingBot:
         frame = self.grab()
         if self.captcha.check(frame):           # "Verify Captcha" window open: answer it first
             return True
+        if self._home_pending and not self.home and not self.death:
+            self.mark_home(frame)               # coordinates weren't readable at Start: record the spot now
         hp, mp = self.read_bars(frame)
         self.stats.update(hp=hp, mp=mp)
         self.read_exp(frame)
@@ -1382,29 +1429,37 @@ class HuntingBot:
             self._start_death(frame, now)
             return True
         self.handle_potions(hp, mp)
-        hit = now - getattr(self, "_hit_at", 0.0)
-        if self.rest and hit < 1.0 and not self.rest.get("goto"):
-            self._fight_back()          # hit while resting / looking for a quiet place: fight, even without MP
-            return True
-        if self.rest:
+        if self.rest:                   # after dying in the safe zone: full HP & MP -> buffs -> back to the spot
             return self._rest_step(frame, hp, mp, now)
+        if self._break_step(frame, now):
+            return True
         if self._camera_step(frame, now):
             return True
-        # MP gone: rest only when nothing is fighting the character (8 s without a hit, no target); without
-        # MP the skill key still makes the character hit with its normal attack, standing still just dies
-        if hit > 8.0 and self._should_rest(mp, now) and not self.has_target(frame):
-            self._start_rest(mp)
-            return True
-        if self.buffs and self.handle_buffs():
+        walking = bool(self.homing) or bool(self.brk and self.brk.get("phase") == "home")
+        if self.buffs and not walking and self.handle_buffs(fighting=self.has_target(frame)):
             return True
 
         if self.has_target(frame):
             self.stats["target"] = True
             now = time.time()
             self._target_seen_at = now
-            if self.homing:                     # walking back, a monster got targeted: fight it first
-                log.info("Ada monster ditarget saat balik ke titik -> bunuh dulu, balik setelah aman")
+            if self.homing:                     # walking back / roaming and this one is fought: fight it first
+                log.info("Ada monster yang dilawan saat jalan -> bunuh dulu, lanjut jalan setelahnya")
                 self.homing = None
+            if now >= getattr(self, "_avoid_check_at", 0.0):
+                # a monster on the avoid list is never fought, also when it got targeted another way than the
+                # bot's Tab (clicked by the player, added with "+ Tambah" while fighting it, picked by the game)
+                self._avoid_check_at = now + 0.5
+                if self._is_bad_target(frame):
+                    log.info("Monster yang ditarget ada di daftar hindari -> lepas, cari monster lain")
+                    self.press(self.tcfg.get("clear_target_key") or "esc", "Lepas monster yang dihindari")
+                    self.target_since = self.target_low = self.target_progress_at = None
+                    self.was_targeting = False
+                    self._fight_line = self._fight_frame = None
+                    self._last_thp = 0.0
+                    self._lost_at = 0.0
+                    self._sleep(0.2)
+                    return True
             self.target_since = self.target_since or now
             reason = self._target_stuck(frame, now)
             if reason:
@@ -1415,8 +1470,14 @@ class HuntingBot:
                                "Cek baris skill di game (halaman hotbar berubah / kosong?) & tombol skill di tab Skill")
                         log.warning(msg)
                         self._note("⚠", "Skill tidak kena! Cek baris skill (halaman 1?) / tombolnya")
-                self._remember_bad_target(frame, mp)
-                self.press(self.tcfg.get("clear_target_key") or "esc", "Lepas target yang macet")
+                if not self._remember_bad_target(frame, mp):
+                    # not on the avoid list: a target is only let go when it is avoided (or for a buff) -> keep
+                    # hitting it, check again after the same time
+                    log.info("%s -> tidak masuk daftar hindari, tetap diserang sampai mati", reason.split(" -> ")[0])
+                    self.target_progress_at = now
+                    self.use_skill()
+                    return True
+                self.press(self.tcfg.get("clear_target_key") or "esc", "Lepas monster yang dihindari")
                 self.target_since = self.target_low = self.target_progress_at = None
                 self.was_targeting = False
                 self.stats["unstuck"] += 1
@@ -1450,46 +1511,66 @@ class HuntingBot:
                 self._after_kill = True
             self._last_thp = 0.0
             self.target_since = self.target_low = self.target_progress_at = None
-            # a monster close by always comes first (Tab picks the nearest one, also one that is hitting the
-            # character); only when none is in reach does the character walk (one step per tick) back to the
-            # spot, so a monster met on the way is fought first too
+            # Hunting tied to the spot where the bot was started, in this order:
+            #  1. something is hitting the character -> fight it (Tab picks the nearest = usually the attacker)
+            #  2. a monster was lost with HP left a moment ago -> Tab to find it again
+            #  3. walking back because it left the area -> straight to the spot (only attackers are fought on
+            #     the way; no buff, no camera turn: both stop the walk). Moving to a point inside the area to find
+            #     monsters -> a monster on the way is fought (Tab)
+            #  4. outside the area -> walk back (after HOME_QUIET s: the target bar may only flicker)
+            #  5. inside -> Tab for the nearest monster; none for a while: move to a random point inside the area
+            #     (never just any direction: that walked away step by step). Back to the spot only past the radius
             after_kill = self._after_kill
             self.doing("Cari monster")
-            # dragged very far from the spot (Tab kept picking the next monster further away): walk back and
-            # only fight what is hitting the character, until it is back within twice the limit
-            # being hit: kill the attacker first, walk back only when nothing has hit for SAFE_AFTER_HIT s
+            tick = self.cfg["timing"].get("tick", 0.15)
             if self._under_attack(now):
                 if self.homing:
-                    log.info("Diserang saat balik ke titik -> lawan dulu monster yang menyerang, balik setelah aman")
+                    log.info("Diserang saat jalan -> lawan dulu monster yang menyerang, lanjut setelah aman")
                     self.homing = None
                 self.doing("Diserang -> cari penyerang")
                 if self.acquire_target(frame):
                     self.find_failures = 0
-                self._sleep(self.cfg["timing"].get("tick", 0.15))
-                return True
-            # the monster being fought comes first: walk back only when no monster was targeted for HOME_QUIET s,
-            # none was lost with HP left in the last LOST_GRACE s, and Tab finds nothing now. A target bar
-            # missing for a moment (monster behind something, lost target, a kill counted too early) used to
-            # open the world map right away, leaving a monster that was still alive
-            quiet = (now - getattr(self, "_target_seen_at", 0.0) >= HOME_QUIET
-                     and now - getattr(self, "_lost_at", 0.0) >= LOST_GRACE)
-            far = self._very_far(frame)
-            if far and quiet and self._home_dist(frame) > FAR_LEASH * self.acfg["radius"]:
-                if self._home_check(frame, now, after_kill=True):      # dragged very far: back first
-                    self._after_kill = False
-                    self._sleep(self.cfg["timing"].get("tick", 0.15))
+                    self._engage()
                     return True
+                self._sleep(tick)
+                return True
+            if now - getattr(self, "_lost_at", 0.0) < LOST_GRACE:
+                self.doing("Cari lagi monster yang lepas")
+                if self.acquire_target(frame):
+                    self.find_failures = 0
+                    self._engage()
+                    return True
+                self._sleep(tick)
+                return True
+            anchored = self._anchored(now)
+            d = self._home_dist(frame) if anchored else None
+            outside = d is not None and d > self.acfg["radius"]
+            if anchored and (outside or (self.homing and not self.homing.get("roam"))):
+                if not self.homing and now - getattr(self, "_target_seen_at", 0.0) < HOME_QUIET:
+                    self.doing("Pastikan monster mati, lalu balik ke titik")     # no Tab, wait a moment
+                elif not outside and self.homing and not self.homing.get("leash") and self.acquire_target(frame):
+                    log.info("Ada monster di dekat (masih di dalam area) -> hajar dulu, lanjut balik setelahnya")
+                    self.homing = None
+                    self._after_kill = False
+                else:
+                    if not self.homing:
+                        self._start_homing(now, f"Di luar batas area (jarak {d:.0f} > {self.acfg['radius']:.0f}) "
+                                                f"-> balik ke titik berburu {tuple(self.home['pos'])}, hanya lawan "
+                                                f"monster yang menyerang")
+                    self._home_check(frame, now, after_kill=True)
+                    self._after_kill = False
+                self._sleep(tick)
+                return True
             if self.acquire_target(frame):
                 if self.homing:
-                    log.info("Ada monster di dekat -> hajar dulu, lanjut balik ke titik setelahnya")
+                    log.info("Ada monster di dekat -> hajar dulu")
                     self.homing = None
                 self._after_kill = False
                 self.find_failures = 0
-            elif not quiet and not self.homing:
-                self.doing("Cek monster di sekitar sebelum balik ke titik")    # wait a moment, Tab again
-            elif self._home_check(self.last_frame, time.time(),
-                                  after_kill=after_kill or far or self.homing is not None):
-                self._after_kill = False           # no monster in reach -> one step back to the spot
+                self._engage()
+                return True
+            elif self.homing:                      # moving to a point inside the area to find monsters
+                self._home_check(self.last_frame, time.time(), after_kill=False)
             else:
                 self.find_failures += 1
                 if self.find_failures >= self.tcfg.get("roam_after_failures", 3):
@@ -1514,6 +1595,77 @@ class HuntingBot:
             hist.clear()
             hist.append((now, hp))
 
+    # ---------- periodic pause at the hunting spot ----------
+    def break_left(self, now=None):
+        """Seconds left of the pause at the spot (None: not pausing)."""
+        if not self.brk or self.brk.get("phase") != "pause":
+            return None
+        return max(0.0, self.brk["until"] - (now or time.time()))
+
+    def _break_step(self, frame, now):
+        """Every N minutes (Pengaturan > Area): finish the monster being fought, walk back to the hunting spot,
+        pause there for M minutes (no keys), then hunt again. A monster attacking is still fought (the character
+        doesn't stand still while beaten); the captcha and dying are handled as always. True = this tick used."""
+        c = self.bcfg
+        if not c.get("enabled", True) or float(c.get("every_minutes", 30) or 0) <= 0:
+            self.brk = None
+            return False
+        if self._break_next is None:
+            self._break_next = now + float(c["every_minutes"]) * 60
+        if self.brk is None:
+            if now < self._break_next or self.has_target(frame):
+                return False                    # not yet / a monster is being fought: it is killed first
+            self.brk = {"phase": "home", "since": now}
+            log.info("Sudah %g menit berburu -> balik ke titik awal, lalu jeda %g menit",
+                     float(c["every_minutes"]), float(c.get("minutes", 2)))
+        if self.has_target(frame):
+            return False                        # fighting (an attacker): the normal rules kill it first
+        tick = self.cfg["timing"].get("tick", 0.15)
+        if self._under_attack(now):
+            self.doing("Diserang saat mau jeda -> lawan dulu")
+            self.acquire_target(frame)
+            self._sleep(tick)
+            return True
+        tol = max(self.acfg["tolerance"], self.MAP_NEAR)
+        d = self._home_dist(frame) if self.home else None
+        if self.brk["phase"] == "home":
+            if d is None or d <= tol or now - self.brk["since"] > 5 * 60:
+                if d is not None and d > tol:
+                    log.warning("Belum sampai titik awal setelah 5 menit -> jeda di sini (jarak %.0f)", d)
+                minutes = float(c.get("minutes", 2))
+                self.brk = {"phase": "pause", "until": now + minutes * 60}
+                self.homing = None
+                log.info("Di titik awal%s -> jeda %g menit, lalu lanjut berburu",
+                         "" if d is None else f" {self.coords(frame)}", minutes)
+                self._note("‖", "Jeda %g menit di titik awal" % minutes)
+                return True
+            if not self.homing or self.homing.get("roam"):
+                self._start_homing(now, f"Jeda berkala: jalan ke titik awal {tuple(self.home['pos'])} (jarak {d:.0f})",
+                                   purpose="Ke titik awal untuk jeda")
+            self.doing("Balik ke titik awal untuk jeda")
+            res = self._nav_move(frame, self.homing, tuple(self.home["pos"]), tol, now, 5.0)
+            if res not in ("moving", "arrived"):
+                log.warning("Tidak bisa jalan ke titik awal (%s) -> jeda di sini", res)
+                self.brk["since"] = 0           # pause right here on the next tick
+            if res != "moving":
+                self.homing = None
+            self._sleep(tick)
+            return True
+        # pausing
+        left = self.brk["until"] - now
+        if left <= 0:
+            self.brk = None
+            self._break_next = now + float(c["every_minutes"]) * 60
+            log.info("Jeda selesai -> lanjut berburu (jeda berikutnya %g menit lagi)", float(c["every_minutes"]))
+            return False
+        if d is not None and d > tol + 3 and not self.homing:      # pushed away by a fight: back to the spot
+            self._start_homing(now, "Bergeser saat jeda -> balik ke titik awal", purpose="Ke titik awal untuk jeda")
+        if self.homing and self._nav_move(frame, self.homing, tuple(self.home["pos"]), tol, now, 2.0) != "moving":
+            self.homing = None
+        self.doing("Jeda di titik awal (%d:%02d)" % divmod(int(left + 0.99), 60))
+        self._sleep(0.5)
+        return True
+
     # ---------- random camera turns ----------
     def _camera_step(self, frame, now):
         """Every few seconds (random), hold the right mouse button on empty ground near the bottom-right and
@@ -1533,6 +1685,11 @@ class HuntingBot:
             return False
         if now < self._camera_at:
             return False
+        if self.homing or (self.brk and self.brk.get("phase") == "home"):
+            self._camera_at = max(self._camera_at, now + random.uniform(3, 8))   # walking: a right-click stops it
+            return False
+        if not self.has_target(frame) and now - getattr(self, "_target_seen_at", 0.0) < 5.0:
+            return False                        # a monster just died: find the next one first, turn later
         if self._under_attack(now) and now - getattr(self, "_hit_at", 0.0) < 1.5 or self._map_open(frame):
             self._camera_at = now + random.uniform(2, 6)       # just hit / world map open: a bit later
             return False
@@ -1595,16 +1752,16 @@ class HuntingBot:
         return now - getattr(self, "_hit_at", 0.0) < SAFE_AFTER_HIT
 
     def _target_stuck(self, frame, now):
-        """Reason to give up on the current target, or None."""
-        if now - self.target_since > self.tcfg.get("max_time_per_target", 25):
-            return "Target terlalu lama -> ganti target"
-        if not self.tcfg.get("anti_stuck", True):
-            return None
+        """Reason to give up on the current target, or None. Only when its HP doesn't go down at all for a while
+        (out of reach / behind something): a monster whose HP still goes down is fought until it is dead, however
+        long that takes."""
         thp = self.target_hp(frame)
         if self.target_low is None or thp < self.target_low - 0.01:
             self.target_low, self.target_progress_at = thp, now
             return None
         limit = self.tcfg.get("stuck_seconds", 10)
+        if not self.tcfg.get("anti_stuck", True):
+            limit = max(limit, self.tcfg.get("max_time_per_target", 25))
         if now - self.target_progress_at > limit:
             return f"HP monster tidak berkurang {limit:.0f} detik (terhalang/tidak terjangkau?) -> ganti target"
         return None
@@ -1703,10 +1860,6 @@ def _ui_zone(x, y, w, h):
             or (x < 390 and y > h - 260)                # chat
             or (440 < x < 960 and y > h - 70)           # skill bar
             or (x > w - 180 and y > h - 120))           # potion slots, bag / settings buttons
-
-
-def _rose(now_val, ref, by=0.02):
-    return now_val is not None and ref is not None and now_val > ref + by
 
 
 def _pct(v):

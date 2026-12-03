@@ -27,6 +27,47 @@ def use_slot(n: int) -> Path:
     return _current
 
 
+CHAR_DIR = ROOT / "karakter"   # bot settings per game character: karakter/<akun> - K<karakter>/ (server: any)
+
+
+def _slot_file(n: int) -> Path:
+    return DEFAULT_PATH if n == 1 else ROOT / f"config-{n}.yaml"
+
+
+def _safe(username: str) -> str:
+    return "".join(c if c.isalnum() or c in "-_." else "_" for c in username.strip()) or "akun"
+
+
+def character_dir(username: str, character: int) -> Path:
+    """Account + character slot only: the same character on another server keeps the same settings."""
+    return CHAR_DIR / f"{_safe(username)} - K{int(character)}"
+
+
+def use_character(username: str, character: int, number: int = 0) -> Path:
+    """Bot settings (skills, buffs, potions, calibration, avoid list ...) belong to the game character, not to
+    the window number: changing the order of the accounts (or of the windows) keeps each character's own
+    settings. First time: copied from the window that used this account so far (account n -> window #n:
+    config.yaml / config-n.yaml, avoid.yaml / avoid-n.yaml), else from window #1."""
+    global _current
+    folder = character_dir(username, character)
+    cfg = folder / "config.yaml"
+    if not cfg.exists():                  # folder of an earlier version with the server in it: take it over
+        old = sorted(CHAR_DIR.glob(f"{_safe(username)} - S* K{int(character)}"),
+                     key=lambda d: (d / "config.yaml").stat().st_mtime if (d / "config.yaml").exists() else 0)
+        if old and (old[-1] / "config.yaml").exists() and not folder.exists():
+            old[-1].rename(folder)
+    if not cfg.exists():
+        folder.mkdir(parents=True, exist_ok=True)
+        src = _slot_file(number) if number >= 1 and _slot_file(number).exists() else DEFAULT_PATH
+        if src.exists():
+            shutil.copy(src, cfg)
+            avoid_src = src.with_name(src.name.replace("config", "avoid", 1))
+            if avoid_src.exists():
+                shutil.copy(avoid_src, folder / "avoid.yaml")
+    _current = cfg
+    return cfg
+
+
 def current_path() -> Path:
     return _current or DEFAULT_PATH
 

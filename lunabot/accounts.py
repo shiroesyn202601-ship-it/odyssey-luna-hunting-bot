@@ -104,6 +104,14 @@ def by_number(n: int):
     return None
 
 
+def number_of(username: str) -> int:
+    """1-based place of this account in the list (0 = not in it)."""
+    for i, a in enumerate(load()["accounts"], start=1):
+        if username and a["username"] == username:
+            return i
+    return 0
+
+
 def find(username: str):
     """Current data (password, server, ...) of the account with this username, or None."""
     for a in load()["accounts"]:

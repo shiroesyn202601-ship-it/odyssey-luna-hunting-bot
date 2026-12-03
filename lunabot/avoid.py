@@ -1,14 +1,18 @@
-"""Monsters to avoid, kept per profile (avoid.yaml next to config.yaml, avoid-2.yaml next to config-2.yaml).
+"""Monsters to avoid: ONE list for every character and every map (karakter/hindari-semua.yaml). A monster
+avoided once (by hand or because it got stuck) is avoided by all characters, in every map.
 
 A monster is recognised by the picture of its name line above the target HP bar ("Lv. 10 Bambooboo"):
-the game draws it on a canvas and text reading of that font is unreliable, the picture is not. The name,
-level and map are text labels for the player (read by Windows OCR when available, editable in the app).
+the game draws it on a canvas and text reading of that font is unreliable, the picture is not. Only the
+letters are compared (not the blue box around them: the same name differed more in grey values than two
+different names did). The name, level and map are text labels for the player (Windows OCR).
+Several app windows (one process each) share the file: a change by another window is read in again.
 
 The same file keeps how often each monster was killed. A monster that is killed regularly but got stuck once
 (blocked by a wall for a moment) is not avoided, and one on the list that gets killed anyway is taken off it.
 """
 import base64
 import logging
+import os
 import threading
 import time
 import uuid
@@ -24,12 +28,30 @@ log = logging.getLogger("lunabot")
 MAX_ENTRIES = 100
 MAX_KILLED = 60
 KILLED_OK = 2                # killed this often -> never put on the list because it got stuck once
-SAME_NAME_DIFF = 10          # mean grey difference of two name pictures that still counts as the same name
+SAME_NAME_MISS = 0.04        # share of letter pixels of one name picture missing in the other: still the same name
+SYNC_EVERY = 2.0             # seconds between checks whether another window changed the file
+_CROSS = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
 
 
 def path():
-    cur = config.current_path()
-    return cur.with_name(cur.name.replace("config", "avoid", 1))
+    return config.CHAR_DIR / "hindari-semua.yaml"
+
+
+def _old_files():
+    """The per-character / per-window lists from before (merged into the shared one once)."""
+    files = sorted(config.CHAR_DIR.glob("*/avoid.yaml")) if config.CHAR_DIR.exists() else []
+    return files + sorted(config.ROOT.glob("avoid*.yaml"))
+
+
+def is_name_line(img):
+    """A monster name line: letters on the blue target box. Pictures taken while the box wasn't there (a white
+    or red bar, a party / NPC panel) must never get on the list: they matched things that are no monster."""
+    if img is None or img.ndim != 3 or img.size == 0:
+        return False
+    b, g, r = (img[..., i].astype(np.int16) for i in range(3))
+    blue = float(((b > r + 40) & (b > g + 10)).mean())
+    text = float(name_mask(img).mean())
+    return blue >= 0.7 and 0.02 <= text <= 0.4
 
 
 def _encode(img):
@@ -45,19 +67,43 @@ def _decode(s):
         return None
 
 
+def name_mask(img):
+    """Letter pixels of a name line: white / grey name, yellow / green / white level (not the blue box)."""
+    b, g, r = (img[..., i].astype(np.int16) for i in range(3))
+    return (((r > 140) & (g > 140)) | ((g > 150) & (r > 90) & (g > b + 20))).astype(np.uint8)
+
+
 def grey(img):
-    return img.mean(axis=2).astype(np.float32) if img.ndim == 3 else img.astype(np.float32)
+    """Comparable form of a name picture (its letter pixels). Name kept for the callers."""
+    if img is None or img.size == 0:
+        return None
+    return name_mask(img) if img.ndim == 3 else img.astype(np.uint8)
 
 
 def same_name(a, b):
-    """a, b: grey name pictures. A different window size gives a slightly different width: compare scaled."""
+    """a, b: grey() of two name pictures. Same name when (nearly) every letter pixel of each lies on / next to
+    a letter pixel of the other, allowing a shift of a pixel or two (text drawn a little thicker / thinner,
+    with or without shadow, a pixel off). A different window size gives another width: compared scaled."""
     if a is None or b is None or a.size == 0 or b.size == 0:
         return False
     if a.shape != b.shape:
         if abs(a.shape[0] - b.shape[0]) > 3 or abs(a.shape[1] - b.shape[1]) > 0.15 * b.shape[1]:
             return False
-        a = cv2.resize(a, (b.shape[1], b.shape[0]), interpolation=cv2.INTER_AREA)
-    return float(np.abs(a - b).mean()) <= SAME_NAME_DIFF
+        b = cv2.resize(b, (a.shape[1], a.shape[0]), interpolation=cv2.INTER_NEAREST)
+    na, nb = int(a.sum()), int(b.sum())
+    if na < 4 or nb < 4 or min(na, nb) < 0.4 * max(na, nb):
+        return False
+    da, db = cv2.dilate(a, _CROSS), cv2.dilate(b, _CROSS)
+    not_da = 1 - da
+    for dy in (0, -1, 1):
+        for dx in (0, -1, 1, -2, 2):
+            sb = np.roll(db, (dy, dx), (0, 1))
+            if int((a & (1 - sb)).sum()) > SAME_NAME_MISS * na:
+                continue
+            m = np.roll(b, (dy, dx), (0, 1))
+            if int((m & not_da).sum()) <= SAME_NAME_MISS * nb:
+                return True
+    return False
 
 
 class AvoidList:
@@ -78,35 +124,105 @@ class AvoidList:
             self.entries = []
             self.killed = []
             p = self._path()
+            self._sync_at = time.time() + SYNC_EVERY
             if not p.exists():
+                if self.file is None:
+                    self._merge_old()
                 return self
-            try:
-                data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
-            except Exception as e:
-                log.warning("Daftar monster dihindari tidak bisa dibaca (%s): mulai kosong.", e)
-                return self
-            for d in data.get("monsters") or []:
-                img = _decode(d.get("img", ""))
-                if img is None:
-                    continue
-                self.entries.append({"id": str(d.get("id") or uuid.uuid4().hex[:8]), "name": str(d.get("name") or ""),
-                                     "level": str(d.get("level") or ""), "map": str(d.get("map") or ""),
-                                     "added": str(d.get("added") or ""), "source": str(d.get("source") or "auto"),
-                                     # saved before kills were counted: an auto entry may be a normal monster
-                                     # that got stuck once -> try it once more before trusting it
-                                     "checked": bool(d.get("checked", d.get("source") == "manual")),
-                                     "img": img, "grey": grey(img)})
-            for d in data.get("killed") or []:
-                img = _decode(d.get("img", ""))
-                if img is not None:
-                    self.killed.append({"name": str(d.get("name") or ""), "level": str(d.get("level") or ""),
-                                        "kills": int(d.get("kills") or 0), "img": img, "grey": grey(img)})
+            self._mtime = self._stat()
+            self._read(p)
             self.version += 1
         return self
 
-    def _ensure(self):
+    def _stat(self):
+        try:
+            return self._path().stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def _merge_old(self):
+        """First start with the shared list: take the monsters (and kill counts) of the old per-character
+        lists into it, each name once, without the pictures that are no monster name."""
+        files = _old_files()
+        for f in files:
+            self._read(f, merge=True)
+        keep = []
+        for e in self.entries:
+            k = self._killed_entry(e["grey"])
+            if e["source"] != "manual" and k and k["kills"] >= KILLED_OK:
+                log.info("%s macet sekali di satu karakter tapi sudah %d kali dibunuh -> tidak ikut dihindari",
+                         (f"Lv {e['level']} {e['name']}").strip(), k["kills"])
+                continue
+            keep.append(e)
+        self.entries = keep
+        if self.entries or self.killed:
+            log.info("Daftar hindari sekarang satu untuk semua karakter & map: %d monster digabung dari %d file "
+                     "lama.", len(self.entries), len(files))
+        try:
+            self._save()
+        except OSError as e:
+            log.warning("Daftar hindari bersama tidak bisa ditulis: %s", e)
+
+    def _sync(self):
+        """Another window changed the shared file: read it in again (its additions count here too)."""
         if not self._loaded:
             self.load()
+            return
+        now = time.time()
+        if now < getattr(self, "_sync_at", 0.0) or self.file is not None:
+            return
+        self._sync_at = now + SYNC_EVERY
+        m = self._stat()
+        if m is not None and m != getattr(self, "_mtime", None):
+            with self.lock:
+                self.entries, self.killed = [], []
+                self._mtime = m
+                self._read(self._path())
+                self.version += 1
+
+    def _read(self, p, merge=False):
+        try:
+            data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+        except Exception as e:
+            log.warning("Daftar monster dihindari %s tidak bisa dibaca (%s).", p.name, e)
+            return
+        for d in data.get("monsters") or []:
+            img = _decode(d.get("img", ""))
+            if img is None or not is_name_line(img):
+                continue
+            g = grey(img)
+            old = next((e for e in self.entries if same_name(g, e["grey"])), None) if merge else None
+            if old is not None:             # the same monster from another character's list
+                for k in ("name", "level", "map"):
+                    v = str(d.get(k) or "")
+                    if v and (not old[k] or len(v) > len(old[k])):
+                        old[k] = v
+                if d.get("source") == "manual":
+                    old["source"] = "manual"
+                continue
+            self.entries.append({"id": str(d.get("id") or uuid.uuid4().hex[:8]), "name": str(d.get("name") or ""),
+                                 "level": str(d.get("level") or ""), "map": str(d.get("map") or ""),
+                                 "added": str(d.get("added") or ""), "source": str(d.get("source") or "auto"),
+                                 # saved before kills were counted: an auto entry may be a normal monster
+                                 # that got stuck once -> try it once more before trusting it
+                                 "checked": bool(d.get("checked", d.get("source") == "manual")),
+                                 "img": img, "grey": g})
+        for d in data.get("killed") or []:
+            img = _decode(d.get("img", ""))
+            if img is None or not is_name_line(img):
+                continue
+            g = grey(img)
+            old = next((k for k in self.killed if same_name(g, k["grey"])), None) if merge else None
+            if old is not None:
+                old["kills"] += int(d.get("kills") or 0)
+                continue
+            self.killed.append({"name": str(d.get("name") or ""), "level": str(d.get("level") or ""),
+                                "kills": int(d.get("kills") or 0), "img": img, "grey": g})
+        self.entries = self.entries[-MAX_ENTRIES:]
+        self.killed = self.killed[-MAX_KILLED:]
+
+    def _ensure(self):
+        self._sync()
 
     def _save(self):
         data = {"monsters": [{k: e[k] for k in ("id", "name", "level", "map", "added", "source", "checked")} |
@@ -114,9 +230,16 @@ class AvoidList:
                 "killed": [{k: e[k] for k in ("name", "level", "kills")} | {"img": _encode(e["img"])}
                            for e in self.killed]}
         p = self._path()
-        tmp = p.with_suffix(".tmp")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(f"{p.stem}.{os.getpid()}.tmp")
         tmp.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
-        tmp.replace(p)
+        for _ in range(5):                  # another window may be writing it this very moment
+            try:
+                tmp.replace(p)
+                break
+            except PermissionError:
+                time.sleep(0.1)
+        self._mtime = self._stat()
         self.version += 1
 
     def snapshot(self):
@@ -141,8 +264,12 @@ class AvoidList:
         return None
 
     def add(self, img, name="", level="", map_name="", source="auto"):
-        """Add (or refresh) a monster. Returns (entry, is_new)."""
+        """Add (or refresh) a monster. Returns (entry, is_new), or None when the picture is no monster name."""
         self._ensure()
+        if not is_name_line(img):
+            log.info("Gambar nama monster tidak jelas (bar target tertutup / bukan monster) -> tidak disimpan "
+                     "di daftar hindari")
+            return None
         g = grey(img)
         with self.lock:
             for e in self.entries:
