@@ -3,6 +3,8 @@
 ## Rilis / update untuk orang lain
 - Rilis atau update yang dibagikan ke orang lain SELALU lewat installer: `build-installer.bat <versi>`
   → `installer/LunaHuntingBot-Setup-<versi>.exe`. Jangan membagikan folder `dist/`.
+- Setelah build, unggah installer ke GitHub Releases (pengguna download dari .../releases/latest):
+  `"C:\Program Files\GitHub CLI\gh.exe" release create v<versi> installer\LunaHuntingBot-Setup-<versi>.exe --title "Luna Hunting Bot <versi>" --notes-file <catatan.md> --latest`
 - Naikkan versi setiap rilis (MAJOR.MINOR.PATCH), lalu perbarui baris "Rilis terakhir" di README.md
   bagian "Rilis / update untuk orang lain".
 - Build installer memakai `build/installer-dist/`, terpisah dari `dist/LunaHuntingBot/` (yang berisi data
