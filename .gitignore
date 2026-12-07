@@ -20,7 +20,6 @@ avoid-*.yaml
 
 # screenshot & log uji coba
 calib/
-captcha-log/
 backup-build-*/
 karakter/
 .last_backup

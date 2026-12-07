@@ -44,14 +44,18 @@ def _old_files():
 
 
 def is_name_line(img):
-    """A monster name line: letters on the blue target box. Pictures taken while the box wasn't there (a white
-    or red bar, a party / NPC panel) must never get on the list: they matched things that are no monster."""
+    """A monster name line: letters on the blue target box (regular monsters) or on a dark background
+    (FIELD BOSS / boss bars). Pictures taken while the box wasn't there (a white or red bar, a party /
+    NPC panel) must never get on the list: they matched things that are no monster."""
     if img is None or img.ndim != 3 or img.size == 0:
         return False
     b, g, r = (img[..., i].astype(np.int16) for i in range(3))
     blue = float(((b > r + 40) & (b > g + 10)).mean())
+    # Boss / FIELD BOSS bars use a dark navy background instead of the standard blue box
+    maxc = np.maximum(b, np.maximum(g, r))
+    dark = float((maxc < 80).mean())
     text = float(name_mask(img).mean())
-    return blue >= 0.7 and 0.02 <= text <= 0.4
+    return (blue >= 0.7 or dark >= 0.4) and 0.02 <= text <= 0.4
 
 
 def _encode(img):

@@ -145,6 +145,8 @@ class HuntingBot:
         self.dcfg = {**DEATH_DEFAULTS, "action": legacy, **(cfg.get("death") or {})}
         self.acfg = {**AREA_DEFAULTS, **(cfg.get("hunt_area") or {})}
         self.death = None               # resurrect state (dict) or None
+        self.stop_reason = ""           # why the bot stopped by itself (for the notification), "" = not stopped
+        self.last_death_at = 0.0        # time of the last death (the notification says "mati" when recent)
         self.coord_anchor = None        # channel drop-down button; map coordinates are next to it
         self.coord_search_at = 0.0
         # (screen offset, map delta) pairs -> learns click direction; kept across saves (same camera)
@@ -538,11 +540,20 @@ class HuntingBot:
 
     # ---------- monsters to avoid (stuck ones, kept per profile in avoid.yaml) ----------
     def _target_line(self, frame):
-        """Colour picture of the target's name line ("Lv. 10 Bambooboo", just above the target HP bar)."""
+        """Colour picture of the target's name line (just above the target HP bar).
+        Regular monsters: ~13 px above the bar. FIELD BOSS / boss bars: name sits higher,
+        so the strip extends up to 35 px above to catch it."""
         reg = self.regions.get("target_bar")
         if not reg or frame is None:
             return None
         x, y, w, h = reg
+        # Try the normal narrow strip first; fall back to a taller strip for boss bars
+        for top in (17, 35):
+            y0 = max(0, y - top)
+            strip = frame[y0:max(y0 + 1, y - 4), max(0, x):x + w]
+            if strip.size and avoid.is_name_line(strip):
+                return strip.copy()
+        # Neither strip passed is_name_line; return the standard one for the caller to handle
         y0 = max(0, y - 17)
         strip = frame[y0:max(y0 + 1, y - 4), max(0, x):x + w]
         return strip.copy() if strip.size else None
@@ -829,6 +840,7 @@ class HuntingBot:
         log.warning("Karakter mati di %s -> bangkit %s", spot or "?",
                     "di tempat (Here!)" if action == "here" else "di Safe zone")
         self.stats["deaths"] += 1
+        self.last_death_at = now
         self.rest = None
         self.reset_fight()
         self.death = {"phase": "dialog", "since": now, "clicks": 0, "spot": spot, "map": sig}
@@ -872,12 +884,14 @@ class HuntingBot:
                 d.update(safe_at=now, since=now, clicks=d["clicks"] + 1)
                 if d["clicks"] > 4:
                     log.error("Dialog konfirmasi bangkit (Yes) tidak muncul -> bot berhenti.")
+                    self.stop_reason = "karakter mati dan tidak bangun lagi (konfirmasi bangkit 'Yes' tidak muncul)"
                     self.death = None
                     return False
             elif hp is not None and hp > 0.02 and now - d["since"] > 2:
                 d.update(phase="wait", clicked_at=now)          # already alive (dialog gone)
             elif now - d["since"] > 45:
                 log.error("Dialog 'Here! / Safe zone' tidak ketemu -> bot berhenti.")
+                self.stop_reason = "karakter mati dan tidak bangun lagi (tombol Here! / Safe zone tidak ketemu)"
                 self.death = None
                 return False
             self._sleep(0.8)
@@ -890,6 +904,7 @@ class HuntingBot:
         if now - d["clicked_at"] > (20 if self.dcfg["action"] == "safe" else 10):
             if d["clicks"] >= 3:
                 log.error("Gagal bangkit setelah 3 kali klik -> bot berhenti.")
+                self.stop_reason = "karakter mati dan tidak bangun lagi (gagal bangkit setelah 3x klik)"
                 self.death = None
                 return False
             d.update(phase="dialog", since=now)
@@ -929,6 +944,8 @@ class HuntingBot:
             self._end_rest("Koordinat tidak terbaca -> berburu di sini saja")
         elif res == "othermap":
             log.error("Safe zone ada di map lain -> tidak bisa jalan balik otomatis. Bot berhenti.")
+            self.stop_reason = ("karakter mati, bangkit di Safe zone yang ada di map lain -> tidak bisa jalan balik "
+                                "ke titik berburu")
             self.rest = None
             return False
         elif res == "arrived":
@@ -1535,6 +1552,9 @@ class HuntingBot:
         if self._dead(hp):
             if self.dcfg["action"] == "stop":
                 log.error("Karakter mati -> bot berhenti.")
+                self.stats["deaths"] += 1
+                self.last_death_at = now
+                self.stop_reason = "karakter mati (pengaturan: bot berhenti saat mati, tidak bangkit otomatis)"
                 return False
             self._start_death(frame, now)
             return True
@@ -1553,7 +1573,14 @@ class HuntingBot:
             self.stats["target"] = True
             now = time.time()
             self._target_seen_at = now
-            if self.homing:                     # walking back / roaming and this one is fought: fight it first
+            if self.homing:
+                # returning to spot (leash=True) + target just appeared (not yet attacked) + not being attacked
+                # → ESC to release, keep walking back; don't interrupt the return for a bystander monster
+                if not self.was_targeting and self.homing.get("leash") and not self._under_attack(now):
+                    log.info("Target baru muncul saat jalan balik (bukan penyerang) -> ESC, lanjut balik ke titik")
+                    self.press(self.tcfg.get("clear_target_key") or "esc", "Lepas monster, lanjut balik ke titik")
+                    self._sleep(0.2)
+                    return True
                 log.info("Ada monster yang dilawan saat jalan -> bunuh dulu, lanjut jalan setelahnya")
                 self.homing = None
             if now >= getattr(self, "_avoid_check_at", 0.0):
@@ -1675,6 +1702,20 @@ class HuntingBot:
                 if self.homing:
                     log.info("Ada monster di dekat -> hajar dulu")
                     self.homing = None
+                # d was None earlier (coords unreadable) so outside=False; re-check now that Tab ran
+                if anchored and self.home:
+                    cur = self.coords(frame)
+                    d_now = (None if cur is None
+                             else math.hypot(cur[0] - self.home["pos"][0], cur[1] - self.home["pos"][1]))
+                    if d_now is not None and d_now > self.acfg["radius"]:
+                        log.info("Tab dapat monster tapi ternyata di luar area (%.0f > %d) -> ESC, balik ke titik",
+                                 d_now, self.acfg["radius"])
+                        self.press(self.tcfg.get("clear_target_key") or "esc",
+                                   "Lepas monster, di luar area -> balik ke titik")
+                        self._sleep(0.2)
+                        self._start_homing(now, f"Di luar area (%.0f > %d) -> balik ke titik %s" %
+                                           (d_now, self.acfg["radius"], tuple(self.home["pos"])))
+                        return True
                 self._after_kill = False
                 self.find_failures = 0
                 self._engage()

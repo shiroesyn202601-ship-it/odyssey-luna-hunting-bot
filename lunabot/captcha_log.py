@@ -12,11 +12,11 @@ import time
 
 import cv2
 
-from .config import ROOT
+from .config import CAPTCHA_ROOT
 
 log = logging.getLogger("lunabot")
 
-DIR = ROOT / "captcha-log"
+DIR = CAPTCHA_ROOT / "captcha-log"
 PICS = DIR / "gambar"
 JOURNAL = DIR / "captcha.jsonl"
 XLSX = DIR / "captcha.xlsx"
@@ -57,7 +57,8 @@ class _Lock:
 
 def record(picture, *, slot, account, character, code, method, result, attempt, detail="", guess_tpl="",
            guess_ocr="", seen="", model="angka"):
-    """Save the picture and add a row. Never raises (a broken record must not stop the hunting)."""
+    """Save the picture and add a row; returns the picture's path (None without one). Never raises (a broken
+    record must not stop the hunting)."""
     try:
         with _Lock():
             PICS.mkdir(parents=True, exist_ok=True)
@@ -72,8 +73,10 @@ def record(picture, *, slot, account, character, code, method, result, attempt, 
             with open(JOURNAL, "a", encoding="utf-8") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
             _write_xlsx()
+            return PICS / name if picture is not None else None
     except Exception as e:
         log.warning("Catatan captcha gagal disimpan: %s", e)
+    return None
 
 
 def _rows():

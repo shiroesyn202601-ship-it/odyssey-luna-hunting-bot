@@ -8,9 +8,14 @@ if getattr(sys, "frozen", False):
     # .exe: user files live next to the exe, bundled defaults inside the package
     ROOT = Path(sys.executable).resolve().parent
     BUNDLE = Path(getattr(sys, "_MEIPASS", ROOT))
+    # captcha-log: when running from inside a dev build (dist/…) use the project root
+    # so the log is committed to git and survives rebuilds; installer users keep it next to the exe
+    _project = ROOT.parent.parent
+    CAPTCHA_ROOT = _project if (_project / "lunabot").is_dir() else ROOT
 else:
     ROOT = Path(__file__).resolve().parent.parent
     BUNDLE = ROOT
+    CAPTCHA_ROOT = ROOT
 
 DEFAULT_PATH = ROOT / "config.yaml"
 LOG_PATH = ROOT / "bot.log"

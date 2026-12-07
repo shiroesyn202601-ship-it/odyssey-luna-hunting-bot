@@ -76,11 +76,11 @@ def map_name(frame, anchor):
 
 def char_name_area(frame, hp_bar):
     """The strip over the HP bar where the character's name is written, wide to the left as well (the name starts
-    left of the bar: a strip starting at the bar read "rman" for "Bomberman")."""
+    left of the bar: without the extra margin the first 1-2 chars get cut off)."""
     if frame is None or not hp_bar:
         return None
     x, y, w, h = hp_bar
-    c = frame[max(0, y - 22):max(1, y - 1), max(0, x - 80):x + w + 20]
+    c = frame[max(0, y - 22):max(1, y - 1), max(0, x - 120):x + w + 20]
     return c if c.size else None
 
 
