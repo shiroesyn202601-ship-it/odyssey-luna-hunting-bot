@@ -74,6 +74,32 @@ def map_name(frame, anchor):
     return re.split(r"\s*[\[\(\{]", best)[0].strip()
 
 
+def char_name_area(frame, hp_bar):
+    """The strip over the HP bar where the character's name is written, wide to the left as well (the name starts
+    left of the bar: a strip starting at the bar read "rman" for "Bomberman")."""
+    if frame is None or not hp_bar:
+        return None
+    x, y, w, h = hp_bar
+    c = frame[max(0, y - 22):max(1, y - 1), max(0, x - 80):x + w + 20]
+    return c if c.size else None
+
+
+def char_name(frame, hp_bar):
+    """Character name over the HP bar, read like map_name (wide strip, 2x / 3x, longest line), without the
+    level ("Lv 50") or lone numbers. "" when nothing readable."""
+    c = char_name_area(frame, hp_bar)
+    if c is None:
+        return ""
+    words = []
+    for s in (2, 3):
+        for line in ocr_lines(cv2.resize(c, None, fx=s, fy=s, interpolation=cv2.INTER_CUBIC)):
+            for w in re.split(r"\s+", line):
+                w = re.sub(r"[^A-Za-z0-9_]", "", w)
+                if len(w) >= 3 and re.search(r"[A-Za-z]{2}", w) and not re.fullmatch(r"(?i)l[vy]l?\d*", w):
+                    words.append(w)
+    return max(words, key=len, default="")
+
+
 def target_name(line_bgr):
     """(level, name) from the target's name line picture ("Lv. 10 Bambooboo"). Either may be ""."""
     if line_bgr is None or line_bgr.size == 0:

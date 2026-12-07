@@ -30,11 +30,45 @@ Update: download installer versi terbaru lalu jalankan lagi. Pengaturan & akun t
 - **Captcha otomatis (tanpa AI, tanpa internet)**: kalau jendela "Verify Captcha" muncul, muncul **notifikasi Windows**
   dan jendela bot dibawa ke depan. Angkanya dibaca dua cara yang dibandingkan per angka: contoh gambar angka 0-9
   (template matching) dan OCR Windows. Selama captcha terbuka bot tidak menekan tombol apa pun.
+  - **Model captcha** (dikenali otomatis dari isi panel & tombolnya; kolom **Model** di Excel):
+    | Tulisan di captcha | Model di Excel | Yang dilakukan bot |
+    |---|---|---|
+    | "Type the four digits." | angka | baca 4 angka lalu ketik (lihat di bawah) |
+    | "Type the digit in another colour." | angka warna lain | angka-angka terpisah; yang **garis luarnya merah & isinya kuning** (lainnya kebalikannya) = jawaban → ketik **angka itu saja** |
+    | "Pick the one that matches." | pilih gambar | 1 simbol di panel + deretan tombol → klik tombol yang **bentuknya paling mirip** |
+    | "Pick the one that is different." | pilih yang beda | panel hanya tulisan + deretan tombol → klik tombol yang **paling beda** dari yang lain (mis. bintang di antara panah) |
+    | "Pick the lit button." | pilih yang beda | sama: lingkaran yang menyala (ada sinar) = paling beda |
+    - Bentuk simbol dibandingkan dari **isian merahnya** (garis kuning membuat semua simbol tampak bulat): seberapa
+      bertumpuk isiannya (bobot terbesar) dan simetrinya (atas-bawah, kiri-kanan, diagonal). Di Excel: kode
+      "gambar N" dan nilai beda per pilihan di Detail baca.
+    - Contoh tiap model ada di `tests/captcha/` (`model-...-jawab-N.png`, `warna-<jawaban>-dari-<angka>.png`) dan ikut
+      diuji `python tests/test_captcha.py`.
+  - **Kalau contoh angka dan OCR berbeda pendapat** (per angka):
+    1. antara 6 dan 8, dan bentuknya jelas → bentuk yang menentukan (8 punya lingkaran atas: tinta di kiri & kanan
+       bagian atas; 6 hanya batang kiri). Tahan terhadap garis captcha yang memotong lingkaran 8 (8743 ≠ 6743).
+    2. selain itu → **OCR kalau bacaan OCR-nya muncul ≥ 2 kali**, kalau hanya 1 kali → contoh angka.
+    Aturan ini benar untuk semua kode yang diketahui (44/44), termasuk 7698 & 6739 (9 dibaca 8 oleh contoh angka)
+    dan 8789 (8 dibaca 6 oleh OCR).
+  - **Cara mengisi**: klik tengah kotak isian, hapus isinya, ketik angka **satu per satu** (game kadang kehilangan
+    angka kalau diketik cepat, mis. 3689 masuk sebagai "36"). **Sebelum klik OK, isi kotak dibaca ulang**; kalau
+    tidak sama dengan kode, dihapus & diketik ulang (maks. 3x). Kalau isi kotak tidak terbaca, langsung OK.
   - Gagal 3x: bot menunggu Anda mengisi manual. Jawaban Anda (dibaca dari kotak isian) **dipelajari**: angka-angkanya
     jadi contoh baru (`captcha-log/angka/`), jadi captcha serupa terbaca benar berikutnya. Jawaban bot yang benar juga
     dipelajari.
-  - **Setiap percobaan dicatat** di `captcha-log/captcha.xlsx`: waktu, jendela, akun, karakter, gambar captcha,
-    tebakan contoh angka, tebakan OCR, kode diketik, hasil. Sheet Ringkasan: akurasi per akun.
+  - **Setiap percobaan dicatat** di `captcha-log/captcha.xlsx`: waktu, jendela, akun, karakter, gambar captcha
+    (diambil setelah mengetik, jadi isi kotak ikut terlihat), tebakan contoh angka, tebakan OCR, kode diketik,
+    **isi kotak sebelum OK**, hasil. Sheet Ringkasan: jumlah per hasil & akurasi per akun.
+  - Arti kolom **Hasil**:
+    | Hasil | Artinya |
+    |---|---|
+    | Benar | Game menerima jawaban bot (jendela captcha tertutup) |
+    | Salah | Kotak berisi kode yang dibaca, tapi game menolak → **angkanya salah baca**; cek gambarnya |
+    | Salah ketik | Kotak berisi angka lain dari kode (angka hilang/sisa ketikan) → **bacaan benar, ketikan yang gagal** |
+    | Tidak terbaca | Kode tidak bisa dibaca sama sekali → bot coba lagi 2 detik kemudian |
+    | Dialog hilang (belum diisi) | Jendela captcha hilang/bergeser saat dibaca → dicoba lagi |
+    | Benar (diisi manual) | Anda yang mengisi setelah bot gagal 3x; angkanya dipelajari |
+  - Catatan sebelum 2026-12-05 belum punya kolom "Isi kotak sebelum OK"; banyak baris "Salah" di sana sebenarnya
+    salah ketik (bacaannya benar).
   - Developer: captcha yang pernah salah → salin gambarnya ke `tests/captcha/<jawaban-benar>.png`, lalu
     `python tests/test_captcha.py --seed` (contoh angka bawaan) dan `python tests/test_captcha.py` (uji).
 - **Putar kamera acak**: sesekali bot menahan klik kanan di tanah kosong kanan bawah lalu menggeser mouse;
@@ -60,7 +94,7 @@ build-installer.bat 1.0.1
 ```
 - Hasilnya `installer/LunaHuntingBot-Setup-<versi>.exe`. Bagikan file ini saja.
 - **Naikkan nomor versi setiap rilis.** Pakai format `MAJOR.MINOR.PATCH`: perbaikan bug = PATCH, fitur baru = MINOR.
-  Rilis terakhir: **1.4.0** (2026-12-03): jeda berkala menggantikan istirahat MP; safe zone jadi bawaan saat mati; perbaikan tampilan daftar akun; installer mengecek Google Chrome; installer diunduh dari GitHub Releases.
+  Rilis terakhir: **1.4.1** (2026-12-07): captcha model baru (angka warna lain, pilih gambar yang sama / yang beda / tombol menyala); baca angka lebih akurat (6/8/9, aturan suara OCR) dan ketik satu per satu + cek kotak sebelum OK; kolom Model & "Isi kotak sebelum OK" di Excel; nama karakter di judul jendela; buka beberapa akun sekaligus; jeda chat 20 detik dengan hitung mundur.
 - Setelah installer jadi, unggah ke GitHub Releases:
   `gh release create v<versi> installer/LunaHuntingBot-Setup-<versi>.exe --title "Luna Hunting Bot <versi>" --notes "..."`
 - Skrip ini build PyInstaller ke `build/installer-dist/` (terpisah dari `dist/`, jadi data Anda di `dist/` aman

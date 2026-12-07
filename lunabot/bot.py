@@ -4,6 +4,7 @@ import collections
 import copy
 import math
 import random
+import re
 import time
 
 import cv2
@@ -62,7 +63,8 @@ MIN_CLICK = 160        # px: a shorter walking click can land on the character i
 HIT_WINDOW = 3.0        # s: HP compared with the highest HP of this long ago ...
 HIT_DROP = 0.008        # ... lower by this much (about 1 px of the HP bar) = the character got hit
 SAFE_AFTER_HIT = 6.0    # s without a hit before walking back to the spot
-LOST_TARGET_HP = 0.5   # target gone while the monster still had this much HP -> lost, not killed
+CHAT_IDLE = 20.0      # s without the player's key/mouse input -> a chat box left open is no longer "chatting"
+LOST_TARGET_HP = 0.5  # target gone while the monster still had this much HP -> lost, not killed
 HOME_QUIET = 1.5       # s without any target before walking back to the spot (target bar may flicker)
 ROAM_SHARE = 0.6       # no monster: walk to a random point this far (x the area limit) around the spot at most
 LOST_GRACE = 8.0       # s after a target was lost with HP left: look for it again (Tab), never walk back
@@ -202,11 +204,15 @@ class HuntingBot:
             self.actions.append((time.time(), what, why, 1))
 
     def press(self, key, why=None):
+        if key and self.player_chatting():
+            return                      # the player is typing in the game chat: the key would land in the text
         if key:
             self._note(str(key), why)
             self.io.press(key)
 
     def click(self, x, y, why=None):
+        if self.player_chatting():
+            return                      # a click on the game picture would take the keyboard from the chat box
         self._note("klik", why)
         self.io.click(x, y)
 
@@ -241,6 +247,40 @@ class HuntingBot:
     _RED = [[[0, 120, 100], [10, 255, 255]], [[170, 120, 100], [180, 255, 255]]]
     _BLUE = [[[95, 120, 100], [130, 255, 255]]]
 
+    def read_char_name(self, frame):
+        """Name of the character over the HP bar (Windows OCR, the same way as the map name: textread.char_name).
+        Read every 3 s while in a map; after 3 readings the name is the one most readings agree with, where a
+        cut-off reading counts for the longer name holding it ("rman" for "Bomberman"), so a part never wins."""
+        name = getattr(self, "char_name", "")
+        now = time.time()
+        if name or now < getattr(self, "_name_at", 0.0) or not self.regions.get("hp_bar") or frame is None:
+            return name
+        self._name_at = now + 3.0
+        read = textread.char_name(frame, self.regions["hp_bar"])
+        reads = self.__dict__.setdefault("_name_votes", {})
+        if read:
+            reads[read] = reads.get(read, 0) + 1
+        total = sum(reads.values())
+        if total < 3:
+            return ""
+
+        def support(cand):
+            return sum(n for r, n in reads.items() if r.lower() in cand.lower())
+        best = max(reads, key=lambda c: (support(c), len(c)))
+        if support(best) >= 2:
+            self.char_name = best
+            log.info("Nama karakter: %s (dari %d bacaan: %s)", best, total,
+                     ", ".join(f"{r} x{n}" for r, n in reads.items()))
+            try:                                    # the strip that was read, to check a wrong name by eye
+                area = textread.char_name_area(frame, self.regions["hp_bar"])
+                from .config import ROOT
+                cv2.imwrite(str(ROOT / "nama-karakter-terbaca.png"), area)
+            except Exception:
+                pass
+        elif total >= 12:
+            reads.clear()                           # no agreement after many readings: start over
+        return getattr(self, "char_name", "")
+
     def detect_in_game(self, frame) -> bool:
         """Character is in a map (not the login / server / character screens): the channel + coordinates box
         by the minimap, or the HP bar with the MP bar under it at the top left. Kept a few seconds so the
@@ -259,6 +299,9 @@ class HuntingBot:
                     log.warning("Cek 'sudah di map' error (%s): %s", getattr(check, "__name__", "?"), e)
         if seen:
             self._in_game_at = now
+            self.read_char_name(frame)
+        elif getattr(self, "char_name", "") and now - getattr(self, "_in_game_at", 0.0) > 30:
+            self.char_name, self._name_votes = "", {}       # back at the character screen: maybe another one
         self.stats["in_game"] = now - getattr(self, "_in_game_at", 0.0) < 6.0
         return self.stats["in_game"]
 
@@ -1364,6 +1407,7 @@ class HuntingBot:
 
     def prepare_keyboard(self):
         """Before (re)starting: no key left held in the game, no text box holding the keyboard."""
+        self._chat_wait = False
         self.release_stuck_keys(force=True)
         check = getattr(self.io, "typing_active", None)
         if check and check():
@@ -1373,6 +1417,70 @@ class HuntingBot:
             if check():
                 self.io.focus_game()
         self._kb_check_at = time.time() + 2.0
+
+    def player_chatting(self) -> bool:
+        """The player is typing in the game's chat box: a text box has the keyboard AND there was real key /
+        mouse input in the last CHAT_IDLE s. The bot then sends no key and no click (they would be typed into
+        the chat / take its focus). A text box left open with nobody typing is closed by _keyboard_guard."""
+        if getattr(self, "_chat_force", False):
+            return False
+        check = getattr(self.io, "typing_active", None)
+        if not check or getattr(getattr(self, "captcha", None), "open", False):
+            return False
+        try:
+            from .idle_watch import seconds_since_input
+            if seconds_since_input() > CHAT_IDLE:
+                return False
+        except Exception:
+            return False
+        return bool(check())
+
+    def chat_left(self):
+        """Seconds until the bot hunts again while the player chats (None: not waiting). Counts down from
+        CHAT_IDLE and starts over at every key / mouse input of the player."""
+        if not getattr(self, "_chat_wait", False):
+            return None
+        try:
+            from .idle_watch import seconds_since_input
+            return max(0.0, CHAT_IDLE - seconds_since_input())
+        except Exception:
+            return None
+
+    def _chat_hold(self) -> bool:
+        """Player chatting: hunting waits (bars and captcha are still read). Returns True while waiting.
+        HP below the potion threshold: survival first -> the chat is closed and the bot drinks."""
+        if not self.player_chatting():
+            if getattr(self, "_chat_wait", False):
+                self._chat_wait = False
+                log.info("Pemain selesai chat -> bot lanjut berburu")
+                self._kb_check_at = time.time() + 1.0
+            return False
+        frame = self.grab()
+        if self.captcha.check(frame):
+            return True
+        hp, mp = self.read_bars(frame)
+        self.stats.update(hp=hp, mp=mp)
+        p = (self.cfg.get("potions") or {}).get("hp") or {}
+        if hp is not None and p.get("enabled", True) and p.get("key") and hp < p.get("threshold", 0):
+            log.warning("HP %.0f%% saat pemain chat -> kotak chat ditutup, minum potion dulu", hp * 100)
+            self._chat_force = True
+            try:
+                self.press("esc", "Tutup chat (HP rendah)")
+                time.sleep(0.2)
+                if self.io.typing_active():
+                    self.io.focus_game()
+            finally:
+                self._chat_force = False
+            self._chat_wait = False
+            return False
+        if not getattr(self, "_chat_wait", False):
+            self._chat_wait = True
+            log.info("Pemain sedang chat di game -> skill/klik bot ditahan sampai %g detik tanpa ketikan", CHAT_IDLE)
+            self._note("💬", "Pemain chat -> bot menunggu %g dtk" % CHAT_IDLE)
+        left = self.chat_left()
+        self.doing("Pemain sedang chat -> menunggu" + (" (%d dtk)" % int(left + 0.99) if left is not None else ""))
+        time.sleep(0.3)
+        return True
 
     def _keyboard_guard(self):
         """Browser mode: if a text box in the game took the keyboard (keys would be typed into it instead
@@ -1401,6 +1509,8 @@ class HuntingBot:
         if not self.io.is_ready():
             self.need_focus = True
             time.sleep(0.3)
+            return True
+        if self._chat_hold():
             return True
         self._keyboard_guard()
         if self.need_focus and self.focus_pt:

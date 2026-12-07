@@ -470,9 +470,12 @@ class App(ctk.CTk):
         try:
             subprocess.Popen(cmd, cwd=str(config.ROOT))
             logging.getLogger("lunabot").info("Membuka aplikasi baru untuk game berikutnya...")
-            text = self.btn_new.cget("text")
+            # several windows opened one after the other: keep the button's own text, not "Membuka..."
+            self._btn_new_text = text = getattr(self, "_btn_new_text", None) or self.btn_new.cget("text")
             self.btn_new.configure(state="disabled", text="Membuka...")
-            self.after(6000, lambda: self.btn_new.configure(state="normal", text=text))
+            if getattr(self, "_btn_new_job", None):
+                self.after_cancel(self._btn_new_job)
+            self._btn_new_job = self.after(6000, lambda: self.btn_new.configure(state="normal", text=text))
         except Exception as e:
             messagebox.showerror("Luna Hunting Bot", f"Gagal membuka aplikasi baru:\n\n{e}", parent=self)
 
@@ -786,8 +789,14 @@ class App(ctk.CTk):
         self.captcha_notify = ctk.BooleanVar(value=cc.get("notify", True))
         self._switch(pg, "Notifikasi Windows & buka jendela ini saat captcha muncul", self.captcha_notify)
         self._row(pg, "Maks. coba per captcha (kali)", "captcha_max_tries", cc.get("max_tries", 3))
-        self._note(pg, "Kalau jendela \"Verify Captcha\" muncul, bot membaca angkanya dengan OCR bawaan Windows "
-                       "(tanpa internet), mengetik jawabannya, lalu klik OK. Gagal terus: isi manual.")
+        self._note(pg, "Kalau jendela \"Verify Captcha\" muncul, bot membaca angkanya dua cara (contoh gambar angka "
+                       "+ OCR bawaan Windows, tanpa internet), mengetik angka satu per satu, mengecek isi kotak "
+                       "(diketik ulang kalau ada angka hilang), lalu klik OK. Model lain juga dijawab: \"digit in "
+                       "another colour\" (ketik angka yang warnanya beda), \"matches\" (klik gambar yang sama), "
+                       "\"different\" / \"lit button\" (klik gambar yang paling beda). "
+                       "Gagal terus: isi manual; jawaban Anda "
+                       "dipelajari. Semua percobaan dicatat di captcha-log\\captcha.xlsx (kolom Hasil: \"Salah\" = "
+                       "salah baca, \"Salah ketik\" = bacaan benar tapi ketikan gagal).")
 
     # ----- monsters to avoid (one list for every character and map, used from the next Tab on) -----
     def _build_avoid(self, pg):
@@ -1133,6 +1142,18 @@ class App(ctk.CTk):
             self.after_cancel(self._toast_job)
         self._toast_job = self.after(ms, lambda: self.toast.fade_out(self.after))
 
+    def _watch_chat(self, w, bot, shown):
+        """The player types in the game chat: the bot holds its skills / clicks -> say so over the game,
+        and again when it goes on hunting (the toast never takes the keyboard from the chat box)."""
+        waiting = bool(shown and w.running and bot and getattr(bot, "_chat_wait", False))
+        was, self._chat_was = getattr(self, "_chat_was", False), waiting
+        if waiting == was or self.game_hidden or self.state() == "iconic":
+            return
+        if waiting:
+            self.show_toast("💬  SEDANG CHAT — BOT MENUNGGU %g DETIK" % __import__("lunabot.bot", fromlist=["CHAT_IDLE"]).CHAT_IDLE, "#1d5fa8", "#7fb8f5", ms=3000)
+        elif w.running:
+            self.show_toast("●  CHAT SELESAI — BOT LANJUT BERBURU", "#178a4a", "#5ee39a", ms=2000)
+
     def _watch_captcha(self, w, bot):
         """Captcha window just appeared: Windows notification + this window (and the game) to the front, so the
         player sees it while doing something else."""
@@ -1247,11 +1268,22 @@ class App(ctk.CTk):
             self._update_badge(w, shown)
             self._update_feed(w, shown)
             self._update_status(w, shown)
+            self._watch_chat(w, bot, shown)
         self._watch_captcha(w, bot)
+        self._update_title(bot)
         if self._check_idle(w, bot, stats):
             return                          # the app was closed
 
         self.after(300, self.refresh)
+
+    def _update_title(self, bot):
+        """Logged in: "Luna Hunting Bot - <character>" (name read over the HP bar), so the windows of several
+        characters are told apart in the taskbar."""
+        name = getattr(bot, "char_name", "") if bot else ""
+        title = "Luna Hunting Bot" + (f" - {name}" if name else "") + instance.title_suffix()
+        if title != getattr(self, "_title", None):
+            self._title = title
+            self.title(title)
 
     def _check_idle(self, w, bot, stats):
         """Close the app when it has been useless for N minutes: no kill (dead, disconnected, stuck in
@@ -1328,6 +1360,9 @@ class App(ctk.CTk):
         pause_left = bot.break_left(now) if hasattr(bot, "break_left") else None
         parts = [("●", "Bot aktif", "#5ee39a")] if pause_left is None else \
             [("‖", "Jeda %d:%02d" % divmod(int(pause_left + 0.99), 60), "#ffc94d")]
+        chat_left = bot.chat_left() if hasattr(bot, "chat_left") else None
+        if chat_left is not None:          # player chatting: hunting waits, countdown restarts at every key
+            parts = [("💬", "Chat - lanjut %d dtk" % int(chat_left + 0.99), "#7fb8f5")]
         if cam_on and left > 0:
             parts.append(("‖", "Kamera jeda %d:%02d" % divmod(int(left + 0.99), 60), "#ffc94d"))
         elif cam_on:
@@ -1758,6 +1793,7 @@ class AccountPicker(ctk.CTkToplevel):
         body = ctk.CTkFrame(self, corner_radius=10, border_width=1)
         body.pack(fill="x", padx=14)
         free = 0
+        self._picks = []                                   # (account number, checkbox var, server, char, channel)
         opt = dict(height=32, font=F(12, "bold"), dynamic_resizing=False)
         for i, a in enumerate(accs, start=1):
             if not a["username"]:
@@ -1782,14 +1818,26 @@ class AccountPicker(ctk.CTkToplevel):
                 cn.set(f"Ch. {a['channel']}")
                 for w in (cn, ch, sv):
                     w.pack(side="right", padx=(6, 0))
-                go = (lambda n=i, sv=sv, ch=ch, cn=cn: self._go(
-                    n, (self._SERVERS.index(sv.get()) + 1, int(ch.get().split()[-1]), int(cn.get().split()[-1]))))
+                var = tk.BooleanVar(value=False)
+                self._picks.append((i, var, sv, ch, cn))
+                # tick one or more accounts, then "Buka N game" opens them all (one new window each)
+                ctk.CTkCheckBox(row, text=text, variable=var, height=36, font=F(13, "bold"), checkbox_width=22,
+                                checkbox_height=22, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                                command=self._count).pack(side="left", fill="x", expand=True, padx=(4, 0))
             else:
-                go = None
-            ctk.CTkButton(row, text=text, anchor="w", height=36, corner_radius=8, font=F(13, "bold"),
-                          fg_color=ACCENT if ok else DISABLED, hover_color=ACCENT_HOVER,
-                          state="normal" if ok else "disabled", command=go).pack(side="left", fill="x", expand=True)
+                ctk.CTkButton(row, text=text, anchor="w", height=36, corner_radius=8, font=F(13, "bold"),
+                              fg_color=DISABLED, state="disabled").pack(side="left", fill="x", expand=True)
         if free:
+            tools = ctk.CTkFrame(body, fg_color="transparent")
+            tools.pack(fill="x", padx=10, pady=(10, 0))
+            self._all = tk.BooleanVar(value=False)
+            if free > 1:
+                ctk.CTkCheckBox(tools, text="Pilih semua", variable=self._all, font=F(12), checkbox_width=18,
+                                checkbox_height=18, command=self._toggle_all).pack(side="left", padx=(4, 0))
+            self._btn_go = ctk.CTkButton(tools, text="", height=36, corner_radius=8, font=F(13, "bold"),
+                                         fg_color=ACCENT, hover_color=ACCENT_HOVER, command=self._go_many)
+            self._btn_go.pack(side="right")
+            self._count()
             ctk.CTkLabel(body, text="Server / karakter / channel di sini hanya untuk jendela baru ini "
                                     "(data di Pengaturan → Akun tidak berubah).", font=F(11), text_color=MUTED,
                          wraplength=560, justify="left").pack(anchor="w", padx=12, pady=(6, 0))
@@ -1816,6 +1864,31 @@ class AccountPicker(ctk.CTkToplevel):
     def _go(self, n, login=None):
         self.destroy()
         self.app.launch_window(n, login)
+
+    def _chosen(self):
+        return [(n, (self._SERVERS.index(sv.get()) + 1, int(ch.get().split()[-1]), int(cn.get().split()[-1])))
+                for n, var, sv, ch, cn in self._picks if var.get()]
+
+    def _count(self):
+        k = len(self._chosen())
+        self._all.set(k == len(self._picks))
+        self._btn_go.configure(text=f"▶  Buka {k} game" if k else "Centang akun yang mau dibuka",
+                               state="normal" if k else "disabled")
+
+    def _toggle_all(self):
+        for _, var, *_ in self._picks:
+            var.set(self._all.get())
+        self._count()
+
+    def _go_many(self):
+        """Open every ticked account, each in its own new window, a few seconds apart (each new window takes
+        its number and copies a Chrome profile on start: one after the other, not all at the same moment)."""
+        chosen = self._chosen()
+        self.destroy()
+        for k, (n, login) in enumerate(chosen):
+            self.app.after(k * 4000, lambda n=n, login=login: self.app.launch_window(n, login))
+        if len(chosen) > 1:
+            logging.getLogger("lunabot").info("Membuka %d game sekaligus (jeda 4 detik per jendela)...", len(chosen))
 
 
 class BigPreview(ctk.CTkToplevel):

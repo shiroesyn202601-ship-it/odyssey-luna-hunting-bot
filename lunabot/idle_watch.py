@@ -11,6 +11,16 @@ class _LastInput(ctypes.Structure):
     _fields_ = [("cbSize", WT.UINT), ("dwTime", WT.DWORD)]
 
 
+def seconds_since_input() -> float:
+    """Seconds since the last real key / mouse input in Windows (the bot's own keys go through the page
+    (CDP), not through Windows, so they don't count)."""
+    li = _LastInput()
+    li.cbSize = ctypes.sizeof(li)
+    if not _u.GetLastInputInfo(ctypes.byref(li)):
+        return 1e9
+    return ((ctypes.windll.kernel32.GetTickCount() - li.dwTime) & 0xFFFFFFFF) / 1000.0
+
+
 class IdleWatch:
     def __init__(self):
         self._pos = None

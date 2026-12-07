@@ -58,6 +58,8 @@ class BotWorker(threading.Thread):
                         self._set_running(False)
                     elif not self.bot.step():
                         self._set_running(False)
+                    elif not getattr(self.bot, "char_name", "") and time.time() >= getattr(self.bot, "_name_at", 0.0):
+                        self.bot.read_char_name(self.bot.grab())    # window title gets the character name
                     else:
                         brk = self.bot.brk
                         self.status = ("Bangkit..." if self.bot.death else

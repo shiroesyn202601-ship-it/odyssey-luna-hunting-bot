@@ -9,7 +9,20 @@ Reading, two ways (no AI):
    single digits, each compared with example pictures of 0-9. Examples come with the app (templates/angka) and
    are LEARNED: every answer the game accepts adds its digits (captcha-log/angka). The more captchas, the surer.
 2. Windows' own OCR, for digits that don't match an example well enough yet.
-Every captcha is recorded (captcha_log: Excel with account, character, picture, time, result).
+
+Second kind (since 2026-12-06), "Pick the one that matches.": one symbol in the panel and a row of symbol buttons
+under it; read_pick compares the shapes (red fill + symmetry) and Solver._answer_pick clicks the closest one.
+Third kind, "Pick the one that is different." / "Pick the lit button.": only text in the panel, the buttons hold
+3+ symbols of which one is unlike the rest (a star among arrows, the circle with a glow): read_odd.
+Fourth kind, "Type the digit in another colour.": separate digits, one with yellow fill and red outline (the
+others red fill, yellow outline): type only that digit (read_colour_digit).
+
+Typing: click the middle of the input box, clear it, press the digits one at a time (typed fast the game drops
+some: 3689 arrived as "36"), then read the box back before OK and retype when it differs (Solver._fill).
+
+Every captcha is recorded (captcha_log: Excel with account, character, picture taken after typing, what the input
+box showed before OK, time, result). Result "Salah" = the game refused the code that was in the box (misread);
+"Salah ketik" = the box held something else than the code (typing failed, the reading was right).
 """
 import logging
 import re
@@ -84,9 +97,205 @@ def ok_button(frame, box):
 
 
 def input_box(box, ok):
-    """Centre of the input box: between the code panel and OK."""
+    """Centre of the input box: its middle sits ~30 px (0.57 x panel height) above the OK button's centre
+    (measured on the logged captcha pictures; the old midpoint formula hit the box's top border)."""
     x, y, w, h = box
-    return x + w // 2, int((y + h + ok[1] - 0.25 * h) / 2)
+    return x + w // 2, int(ok[1] - 0.57 * h)
+
+
+# ---------- "Pick the one that matches." (second kind of captcha window) ----------
+# Same window and title, but the panel shows ONE symbol (moon, 8, arrow, plus, ...) and under it a row of
+# buttons with symbols: click the button whose symbol is the same as the panel's. Symbols are yellow / red /
+# pink on blue (the button frames are not), so a "warm colour" mask cuts them out cleanly.
+PICK_STRIP = (90, 25, 95)    # option row: x from box x - 90 to box right + 90, y from panel bottom + 25 to + 95
+PICK_SIZE = 32               # symbols are compared at this size (panel and buttons draw them at different sizes)
+
+
+def _warm(img):
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    H, S, V = (hsv[:, :, i].astype(np.int16) for i in range(3))
+    return (((H < 35) | (H > 150)) & (S > 90) & (V > 120)).astype(np.uint8)
+
+
+def _symbols(img, min_area=120):
+    """Warm-coloured blobs: [(x, y, w, h, mask cut to the blob)]."""
+    n, lab, st, _ = cv2.connectedComponentsWithStats(_warm(img), connectivity=8)
+    return [(int(st[i][0]), int(st[i][1]), int(st[i][2]), int(st[i][3]),
+             (lab[st[i][1]:st[i][1] + st[i][3], st[i][0]:st[i][0] + st[i][2]] == i).astype(np.uint8) * 255)
+            for i in range(1, n) if st[i][4] >= min_area]
+
+
+def _red_part(img, sym):
+    """The red / pink fill inside a symbol (its thick yellow outline makes every symbol a round blob; the fill
+    keeps the real shape: cross, moon, 8, arrow). Cut to its own box; None when there is no red."""
+    x, y, w, h, mask = sym
+    hsv = cv2.cvtColor(img[y:y + h, x:x + w], cv2.COLOR_BGR2HSV)
+    H, S, V = (hsv[:, :, i].astype(np.int16) for i in range(3))
+    m = (((H < 12) | (H > 150)) & (S > 80) & (V > 80)).astype(np.uint8) * 255
+    m[mask == 0] = 0
+    ys, xs = np.nonzero(m)
+    if len(xs) < 12:
+        return None
+    return m[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+
+
+def _norm(mask):
+    """Mask -> PICK_SIZE x PICK_SIZE floats, centred on a square (keeps the aspect ratio)."""
+    h, w = mask.shape
+    s = max(h, w)
+    sq = np.zeros((s, s), np.uint8)
+    sq[(s - h) // 2:(s - h) // 2 + h, (s - w) // 2:(s - w) // 2 + w] = mask
+    return cv2.resize(sq, (PICK_SIZE, PICK_SIZE), interpolation=cv2.INTER_AREA).astype(np.float32) / 255
+
+
+def _iou(a, b):
+    return float(np.minimum(a, b).sum() / max(1e-6, np.maximum(a, b).sum()))
+
+
+def _feats(mask):
+    """Shape numbers that survive the size difference between panel and buttons: mirror up/down, mirror
+    left/right, mirror on the diagonal (a cross has all three, an arrow only left/right), how full it is."""
+    n = _norm(mask)
+    return np.array([_iou(n, n[::-1]), _iou(n, n[:, ::-1]), _iou(n, n.T), float((mask > 0).mean())])
+
+
+def _pick_distance(t_img, t_sym, o_img, o_sym):
+    """0 = same symbol; bigger = more different. Mostly the red fill, a little the outline."""
+    d = 0.5 * float(np.abs(_feats(t_sym[4]) - _feats(o_sym[4])).sum())
+    tr, orr = _red_part(t_img, t_sym), _red_part(o_img, o_sym)
+    if tr is not None and orr is not None:
+        # overlap of the red fills counts double: symmetry alone put a skewed panel arrow nearer a star
+        d += 0.5 * float(np.abs(_feats(tr) - _feats(orr)).sum()) + 2.0 * (1.0 - _iou(_norm(tr), _norm(orr)))
+    elif (tr is None) != (orr is None):
+        d += 1.0                                                  # one red-filled, the other not
+    return d
+
+
+def read_pick(frame, box):
+    """The window is the "pick the matching symbol" kind: {"target": (w, h), "options": [(cx, cy, score)],
+    "best": index, "detail": str}; None when it is the usual "type the four digits" kind. Digit captchas have one
+    wide blob in the panel (the digits touch) and only the input box under it, never a row of symbols."""
+    x, y, w, h = box
+    fh, fw = frame.shape[:2]
+    target = [s for s in _symbols(frame[y:y + h, x:x + w]) if s[2] <= 1.6 * s[3] and s[3] <= 1.6 * s[2]]
+    if len(target) != 1:
+        return None
+    panel = frame[y:y + h, x:x + w]
+    tx, ty, tw, th, _ = target[0]
+    sx0, sy0 = max(0, x - PICK_STRIP[0]), min(fh, y + h + PICK_STRIP[1])
+    strip = frame[sy0:min(fh, y + h + PICK_STRIP[2]), sx0:min(fw, x + w + PICK_STRIP[0])]
+    if strip.size == 0:
+        return None
+    opts = [s for s in _symbols(strip) if 0.6 * th <= s[3] <= 2.0 * th and 0.5 * tw <= s[2] <= 2.2 * tw]
+    if len(opts) < 2:
+        return None
+    opts.sort(key=lambda s: s[0])                                 # left to right
+    options = [(sx0 + s[0] + s[2] // 2, sy0 + s[1] + s[3] // 2, _pick_distance(panel, target[0], strip, s))
+               for s in opts]
+    best = min(range(len(options)), key=lambda i: options[i][2])
+    detail = "simbol %dx%d | beda per pilihan (kecil = mirip): %s" % (
+        tw, th, " ".join("%d:%.2f" % (i + 1, o[2]) for i, o in enumerate(options)))
+    return {"target": (tw, th), "options": options, "best": best, "detail": detail}
+
+
+def read_odd(frame, box):
+    """The "odd one out" kinds: "Pick the one that is different." (3 arrows and a star) and "Pick the lit
+    button." (4 red circles, one with a glow and rays). The panel holds only white text (no symbol), the buttons
+    3+ symbols of about one size: click the one most unlike the others. Same answer shape as read_pick;
+    None when the window is not this kind."""
+    x, y, w, h = box
+    fh, fw = frame.shape[:2]
+    if _symbols(frame[y:y + h, x:x + w], 60):
+        return None                                   # a symbol (matching kind) or digits in the panel
+    sx0, sy0 = max(0, x - PICK_STRIP[0]), min(fh, y + h + PICK_STRIP[1])
+    strip = frame[sy0:min(fh, y + h + PICK_STRIP[2]), sx0:min(fw, x + w + PICK_STRIP[0])]
+    if strip.size == 0:
+        return None
+    opts = [s for s in _symbols(strip, 150) if 0.6 <= s[2] / s[3] <= 1.6 and s[3] >= 12]
+    if len(opts) < 3:
+        return None
+    mid = float(np.median([s[3] for s in opts]))
+    opts = sorted([s for s in opts if 0.6 * mid <= s[3] <= 1.6 * mid], key=lambda s: s[0])
+    if len(opts) < 3:
+        return None
+    n = len(opts)
+    dist = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        for j in range(i + 1, n):
+            dist[i][j] = dist[j][i] = _pick_distance(strip, opts[i], strip, opts[j])
+    odd = [sum(row) / (n - 1) for row in dist]        # how unlike the others each one is (big = odd one out)
+    options = [(sx0 + s[0] + s[2] // 2, sy0 + s[1] + s[3] // 2, d) for s, d in zip(opts, odd)]
+    best = max(range(n), key=lambda i: odd[i])
+    detail = "cari yang beda | beda dari yang lain (besar = beda): %s" % " ".join(
+        "%d:%.2f" % (i + 1, d) for i, d in enumerate(odd))
+    return {"target": None, "options": options, "best": best, "detail": detail, "kind": "beda"}
+
+
+def _red_yellow(img):
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    H, S, V = (hsv[:, :, i].astype(np.int16) for i in range(3))
+    warm = (S > 80) & (V > 90)
+    return warm & ((H < 12) | (H > 150)), warm & (H >= 15) & (H < 35)
+
+
+def _read_glyph(glyph):
+    """One digit from a white-on-black picture: digit examples and Windows OCR. (digit, how)."""
+    from . import textread
+    d = _norm_digit(glyph)
+    if d is None:
+        return "", "-"
+    ex = _examples()
+    lab, s, sure = match_digit(d, ex) if ex else ("", 0.0, False)
+    ys, xs = np.nonzero(glyph)
+    g = glyph[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+    img = cv2.cvtColor(255 - g, cv2.COLOR_GRAY2BGR)
+    votes = {}
+    for f in (2, 3, 4):
+        big = cv2.copyMakeBorder(cv2.resize(img, None, fx=f, fy=f, interpolation=cv2.INTER_CUBIC), 25, 25, 25, 25,
+                                 cv2.BORDER_CONSTANT, value=(255, 255, 255))
+        t = re.sub(r"[^0-9]", "", "".join(textread.ocr_lines(big)).translate(_FIX))
+        if len(t) == 1:
+            votes[t] = votes.get(t, 0) + 1
+    o = max(votes, key=votes.get) if votes else ""
+    if o and (o == lab or votes[o] >= 2 or not lab):
+        return o, f"contoh {lab or '?'}({s:.2f}) OCR {o}x{votes[o]}"
+    return lab, f"contoh {lab or '?'}({s:.2f}) OCR {o or '-'}"
+
+
+def read_colour_digit(frame, box):
+    """"Type the digit in another colour.": separate digits, most red with a yellow outline, one (or more) the
+    other way round (yellow fill, red outline). Answer = the digit(s) whose OUTLINE colour is the odd one,
+    read from their fill. {"code", "how", "detail", ...like read_code}; None when not this kind (the usual
+    captcha has all digits alike, mostly touching each other)."""
+    x, y, w, h = box
+    panel = frame[y:y + h, x:x + w]
+    syms = sorted([s for s in _symbols(panel, 60) if s[3] >= 0.3 * h and s[2] <= 1.3 * s[3]], key=lambda s: s[0])
+    if not 3 <= len(syms) <= 6:
+        return None
+    red, yellow = _red_yellow(panel)
+    kernel = np.ones((3, 3), np.uint8)
+    rings = []
+    for sx, sy, sw, sh, m in syms:
+        inner = cv2.erode(m, kernel, iterations=2)
+        ring = (m > 0) & (inner == 0)
+        r, yl = red[sy:sy + sh, sx:sx + sw][ring].sum(), yellow[sy:sy + sh, sx:sx + sw][ring].sum()
+        rings.append(r / max(1, r + yl))                         # share of red on the outline
+    odd = [i for i, v in enumerate(rings) if v >= 0.5]
+    normal = [i for i, v in enumerate(rings) if v < 0.5]
+    if not odd or len(normal) < 2 or len(odd) >= len(normal):
+        return None
+    code, how = "", []
+    for i in odd:
+        sx, sy, sw, sh, m = syms[i]
+        fill = (yellow[sy:sy + sh, sx:sx + sw] & (m > 0)).astype(np.uint8) * 255   # yellow fill = the digit
+        fill = cv2.morphologyEx(fill, cv2.MORPH_OPEN, kernel)
+        dg, info = _read_glyph(fill)
+        code += dg
+        how.append(f"angka ke-{i + 1}: {info}")
+    detail = "warna lain di angka ke-%s | garis luar merah: %s | %s" % (
+        ",".join(str(i + 1) for i in odd), " ".join("%.2f" % v for v in rings), "; ".join(how))
+    return {"code": code, "how": "angka warna lain", "detail": detail, "guess_tpl": "-", "guess_ocr": "-",
+            "digits": []}
 
 
 def code_area(frame, box):
@@ -270,6 +479,35 @@ def is_eight(binary):
     return _holes(binary, 0, 0.02)[0] and _holes(binary, 3, 0.04)[1]
 
 
+def upper_two_sides(digit):
+    """Share of the rows in the upper part of a digit picture that have ink on the left AND on the right side.
+    An 8 has its top loop there (both sides), a 6 only its stem (left). Survives the line through the code that
+    opens the 8's top hole (8743 was read 6743 by OCR; the hole test missed it). Measured on the examples:
+    6 = 0.0-0.57, 8 = 0.38-0.88 (so only the clear ends decide, and only when OCR and examples disagree)."""
+    ys, xs = np.nonzero(digit > 127)
+    if len(xs) == 0:
+        return 0.0
+    d = (digit[ys.min():ys.max() + 1, xs.min():xs.max() + 1] > 127).astype(np.int8)
+    H, W = d.shape
+    rows = d[int(0.12 * H):max(int(0.12 * H) + 1, int(0.42 * H))]
+    both = 0
+    for r in rows:
+        edges = np.diff(np.concatenate([[0], r, [0]]))
+        starts, ends = np.nonzero(edges == 1)[0], np.nonzero(edges == -1)[0]
+        if len(starts) >= 2 and starts[0] <= 0.35 * W and ends[-1] >= 0.7 * W:
+            both += 1
+    return both / len(rows)
+
+
+SIX_EIGHT = (0.35, 0.60)     # at most / at least: surely 6 / surely 8 (all known 6s <= 0.57, 8s down to 0.38)
+
+
+def six_or_eight(digit):
+    """"6", "8" or "" (not sure) from the digit's shape alone."""
+    f = upper_two_sides(digit)
+    return "6" if f <= SIX_EIGHT[0] else "8" if f >= SIX_EIGHT[1] else ""
+
+
 def _examples():
     ex = []
     for base in _digit_dirs():
@@ -333,16 +571,16 @@ def read_code(frame, box):
 
     Both ways always run and are compared digit by digit (one way alone confused 8 with 6):
     - both say the same digit -> that digit
-    - they differ -> the example only when it is very sure (SURE_ALONE), else OCR
+    - they differ on 6 / 8 and the shape is clear (six_or_eight) -> the shape
+    - else they differ -> OCR when it read this code 2+ times, else the example
     - OCR read another number of digits -> examples only when every digit is sure, else the OCR reading"""
     masks = _masks(code_area(frame, box))
     digits = segment(masks)
     examples = _examples()
     tpl = [match_digit(d, examples) for d in digits] if examples else []
-    raw = getattr(segment, "raw", [])
-    if tpl and len(raw) == len(tpl):
-        tpl = [("8", max(s, SURE_ALONE), True) if is_eight(m) else (lab, s, sure)
-               for (lab, s, sure), m in zip(tpl, raw)]
+    # (the old is_eight override, "two holes -> surely 8", is off since 2026-12-07: it took the 9 of 7698 and
+    # 6739 for a sure 8; with the 6/8 shape check and the OCR-votes rule below every known code reads right
+    # without it, 44/44)
     tpl_txt = " ".join(f"{lab or '?'}({s:.2f}{'' if sure else '?'})" for lab, s, sure in tpl)
     guess_tpl = "".join(lab if sure else (lab or "?") + "?" for lab, _, sure in tpl)
     ocr, votes_txt, votes = read_ocr(masks, len(digits) or CODE_LEN)
@@ -357,13 +595,22 @@ def read_code(frame, box):
     detail = (f"contoh: {tpl_txt}" if tpl else f"dipotong {len(digits)} angka") + f" | OCR: {votes_txt}"
     out = {"digits": digits, "detail": detail, "guess_tpl": guess_tpl or "-", "guess_ocr": ocr or "-"}
     if tpl and ocr and len(ocr) == len(tpl):
+        # where they differ: the 6/8 shape when it is clear, else OCR when it read this code 2+ times, else the
+        # examples. "Very sure" examples used to win: they read 9 as 8 (7698 -> 7688, 6739 -> 6738) against an
+        # OCR that had it right 6x / 2x; and OCR seen once lost: 6789 (x1) for 8789. 44/44 on all known codes.
+        ocr_votes = votes.get(ocr, 0)
         code, used_tpl = "", 0
-        for (lab, s, sure), o in zip(tpl, ocr):
-            if lab == o or (sure and s >= SURE_ALONE):
+        for (lab, s, sure), o, pic in zip(tpl, ocr, digits):
+            if {lab, o} == {"6", "8"} and six_or_eight(pic):
+                code += six_or_eight(pic)                 # the two ways disagree on 6 / 8: the shape decides
+                used_tpl += code[-1] != o
+            elif lab == o:
                 code += lab
-                used_tpl += lab != o
+            elif ocr_votes >= 2:
+                code += o                                 # OCR read this code at least twice: OCR
             else:
-                code += o
+                code += lab                               # OCR saw it only once: the digit examples
+                used_tpl += 1
         agree = sum(lab == o for (lab, _, _), o in zip(tpl, ocr))
         how = ("contoh = OCR" if agree == len(ocr) else
                f"contoh + OCR ({agree}/{len(ocr)} sama)")
@@ -434,29 +681,76 @@ class Solver:
 
     def character(self, frame):
         """ "karakter 2 · ShiroeSyn": character number of the account + name read above the HP bar (once)."""
+        if getattr(self.bot, "char_name", ""):
+            self._char_name = self.bot.char_name          # agreed on by several readings (window title)
         if not self._char_name:
             reg = (getattr(self.bot, "regions", None) or {}).get("hp_bar")
             if reg:
                 from . import textread
-                x, y, w, h = reg
-                c = frame[max(0, y - 19):max(1, y - 2), max(0, x - 4):x + w]
-                names = []
-                if c.size:
-                    for f in (3, 4):
-                        big = cv2.copyMakeBorder(cv2.resize(c, None, fx=f, fy=f, interpolation=cv2.INTER_CUBIC),
-                                                 20, 20, 20, 20, cv2.BORDER_REPLICATE)
-                        names += [re.sub(r"[^A-Za-z0-9_]", "", t) for t in textread.ocr_lines(big)]
-                self._char_name = max(names, key=len, default="")
+                self._char_name = textread.char_name(frame, reg)   # one reading, same way as the title
         num = (self.account or {}).get("character")
         return " · ".join(p for p in (f"karakter {num}" if num else "", self._char_name) if p)
 
-    def _record(self, frame, box, r, result, code=None, how=None):
+    def _answer_pick(self, frame, box, pick):
+        """"Pick the one that matches.": click the button whose symbol is most like the panel's."""
+        bot = self.bot
+        n = pick["best"] + 1
+        cx, cy, _ = pick["options"][pick["best"]]
+        odd = pick.get("kind") == "beda"
+        r = {"code": f"gambar {n}", "how": "cari yang beda" if odd else "cocokkan gambar", "detail": pick["detail"], "guess_tpl": "",
+             "guess_ocr": "", "digits": []}
+        self._round.update(shot=frame, box=box, r=r)
+        log.info("Captcha pilih gambar (percobaan %d): klik pilihan %d dari %d (%s)", self.tries, n,
+                 len(pick["options"]), pick["detail"])
+        bot.click(cx, cy, why=f"Captcha: pilih gambar {n}")
+        bot._note(f"🖼{n}", "Captcha: pilih gambar yang beda" if odd else "Captcha: pilih gambar yang sama")
+        bot._sleep(1.2)
+        if find_box(bot.grab()) is None:
+            log.info("Captcha pilih gambar selesai (benar).")
+            self._record(frame, box, r, "Benar")
+            self._round, self.open, self.tries = None, False, 0
+        else:
+            log.warning("Captcha masih terbuka setelah klik gambar %d (salah pilih?)", n)
+            self._record(frame, box, r, "Salah")
+        self.next_check = time.time() + 0.5
+        return True
+
+    def _record(self, frame, box, r, result, code=None, how=None, seen=""):
         x, y, w, h = box
-        win = frame[max(0, y - 45):y + 3 * h, max(0, x - 15):x + w + 15].copy()
+        # wide enough for the option buttons of the "pick the matching symbol" window
+        win = frame[max(0, y - 45):y + 3 * h, max(0, x - 60):x + w + 60].copy()
         captcha_log.record(win, slot=self.slot, account=(self.account or {}).get("username"),
                            character=self.character(frame), code=r["code"] if code is None else code,
                            method=how or r["how"], result=result, attempt=self.tries, detail=r["detail"],
-                           guess_tpl=r["guess_tpl"], guess_ocr=r["guess_ocr"])
+                           guess_tpl=r["guess_tpl"], guess_ocr=r["guess_ocr"], seen=seen,
+                           model={"cocokkan gambar": "pilih gambar", "cari yang beda": "pilih yang beda",
+                                  "angka warna lain": "angka warna lain"}.get(
+                               r.get("how"), "angka"))
+
+    def _fill(self, box, ok, code, rounds=3):
+        """Clear the input box and type the code one key at a time, then read the box back: the game sometimes
+        drops keys typed fast (a box left with "36" for 3689), so retype until the box shows the code.
+        Returns (what the box shows, picture after typing); "" when the box could not be read."""
+        bot = self.bot
+        seen, shot = "", None
+        for n in range(rounds):
+            bot.click(*input_box(box, ok), why="Klik kotak isian captcha")
+            time.sleep(0.3)
+            bot.io.press("end")
+            for _ in range(8):
+                bot.io.press("backspace")
+                time.sleep(0.04)
+            for ch in code:
+                bot.io.press(ch)
+                time.sleep(0.15)
+            time.sleep(0.35)
+            shot = bot.grab()
+            seen = read_input(shot, box)
+            if seen == code or not seen:        # right, or the box can't be read: don't retype blindly
+                break
+            log.warning("Captcha: kotak isian berisi %r, bukan %s -> hapus & ketik ulang (%d/%d)",
+                        seen, code, n + 1, rounds)
+        return seen, shot
 
     def _closed(self):
         """The window went away. Typed by the player (not one of the bot's codes) -> learn from it."""
@@ -520,7 +814,10 @@ class Solver:
 
         self.tries += 1
         bot.doing("Jawab captcha")
-        r = read_code(frame, box)
+        pick = read_pick(frame, box) or read_odd(frame, box)
+        if pick:
+            return self._answer_pick(frame, box, pick)
+        r = read_colour_digit(frame, box) or read_code(frame, box)   # "digit in another colour" first
         self._round.update(shot=frame, box=box, r=r,
                            code_pic=cv2.cvtColor(code_area(frame, box), cv2.COLOR_BGR2GRAY).astype(np.float32))
         code, how = r["code"], r["how"]
@@ -541,26 +838,22 @@ class Solver:
             return True
         ok = ok_button(frame, box2)
         log.info("Captcha terbaca: %s (%s, percobaan %d) -> isi & OK", code, how, self.tries)
-        bot.click(*input_box(box2, ok), why="Klik kotak isian captcha")
-        time.sleep(0.25)
-        bot.io.press("end")
-        for _ in range(12):
-            bot.io.press("backspace")
-        bot.io.type_text(code)
+        seen, typed_shot = self._fill(box2, ok, code)
         self._round["typed"].append(code)
         bot._note(code, "Ketik kode captcha")
-        time.sleep(0.25)
         bot.click(*ok, why="OK captcha")
         bot._sleep(1.2)
         if find_box(bot.grab()) is None:
             n = learn(r["digits"], code)
             log.info("Captcha selesai (benar).%s", f" {n} contoh angka baru dipelajari." if n else "")
-            self._record(shot, box, r, "Benar")
+            self._record(typed_shot, box2, r, "Benar", seen=seen)
             self._round = None
             self.open = False
             self.tries = 0
         else:
-            log.warning("Captcha masih terbuka setelah OK (jawaban %s salah?)", code)
-            self._record(shot, box, r, "Salah")
+            bad_typing = bool(seen) and seen != code
+            log.warning("Captcha masih terbuka setelah OK (%s)", f"kotak berisi {seen}, bukan {code}" if bad_typing
+                        else f"jawaban {code} salah?")
+            self._record(typed_shot, box2, r, "Salah ketik" if bad_typing else "Salah", seen=seen)
         self.next_check = time.time() + 0.3
         return True
