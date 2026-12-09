@@ -3,6 +3,7 @@ import copy
 import logging
 import os
 import queue
+import re
 import sys
 import tempfile
 import threading
@@ -131,7 +132,7 @@ class App(ctk.CTk):
         if account:                         # bot settings of that game character (not of the window number)
             who = {**account, **(login_override or {})}
             config.use_character(who["username"], who["character"], accounts.number_of(account["username"]))
-        self.title("Luna Hunting Bot" + instance.title_suffix())
+        self.title(f"v{__version__} · Luna Hunting Bot" + instance.title_suffix())
         self.geometry("1180x740")
         self.minsize(1080, 680)
         ico = config.BUNDLE / "icon.ico"
@@ -1356,10 +1357,10 @@ class App(ctk.CTk):
         self.after(200, self.refresh)       # a bit snappier: the map overlay appears / clears quickly
 
     def _update_title(self, bot):
-        """Logged in: "Luna Hunting Bot - <character>" (name read over the HP bar), so the windows of several
-        characters are told apart in the taskbar."""
+        """Logged in: "v<versi> · Luna Hunting Bot - <character>" (name read over the HP bar), so the windows of
+        several characters are told apart in the taskbar, and the app version is always visible in the title."""
         name = getattr(bot, "char_name", "") if bot else ""
-        title = "Luna Hunting Bot" + (f" - {name}" if name else "") + instance.title_suffix()
+        title = f"v{__version__} · Luna Hunting Bot" + (f" - {name}" if name else "") + instance.title_suffix()
         if title != getattr(self, "_title", None):
             self._title = title
             self.title(title)
@@ -1602,15 +1603,13 @@ class App(ctk.CTk):
 
     # ---------- cek & pasang update dari GitHub Releases ----------
     def _build_update_tab(self, tab):
-        self._hint(tab, "Bandingkan versi aplikasi ini dengan rilis terbaru di GitHub. Kalau ada yang lebih baru, "
-                        "tekan “Update sekarang” untuk mengunduh & memasang — aplikasi akan tertutup saat "
-                        "memasang, jadi hentikan dulu bot yang sedang berburu.").pack(anchor="w", pady=(2, 6))
-        box = ctk.CTkFrame(tab, fg_color=SURFACE2, corner_radius=8)
-        box.pack(fill="x", pady=(0, 8))
-        ctk.CTkLabel(box, text=f"Versi terpasang:  {__version__}", font=F(14, "bold")).pack(
-            anchor="w", padx=12, pady=(10, 2))
-        self.upd_latest_lbl = ctk.CTkLabel(box, text="Versi terbaru:  (mengecek…)", font=F(13), text_color=MUTED)
-        self.upd_latest_lbl.pack(anchor="w", padx=12, pady=(0, 10))
+        self._hint(tab, "Versi aplikasi ini ada di judul jendela (paling atas). Di sini kamu bisa cek rilis "
+                        "terbaru di GitHub. Kalau ada yang lebih baru, tekan “Update sekarang” — "
+                        "aplikasi akan tertutup saat memasang, jadi hentikan dulu bot yang sedang berburu.").pack(
+            anchor="w", pady=(2, 8))
+        self.upd_latest_lbl = ctk.CTkLabel(tab, text="Versi terbaru di GitHub:  (mengecek…)",
+                                           font=F(15, "bold"), text_color=MUTED)
+        self.upd_latest_lbl.pack(anchor="w", pady=(0, 8))
         row = ctk.CTkFrame(tab, fg_color="transparent")
         row.pack(fill="x")
         self.upd_check_btn = ctk.CTkButton(row, text="Cek update", width=120, height=30, corner_radius=10,
@@ -1667,8 +1666,33 @@ class App(ctk.CTk):
             self.upd_status.configure(text="")
         self.upd_notes.configure(state="normal")
         self.upd_notes.delete("1.0", "end")
-        self.upd_notes.insert("1.0", (info.get("notes") or "(tidak ada catatan rilis)").strip())
+        self.upd_notes.insert("1.0", self._pretty_notes(info.get("notes")) or "(tidak ada catatan rilis)")
         self.upd_notes.configure(state="disabled")
+
+    @staticmethod
+    def _pretty_notes(md):
+        """Catatan rilis GitHub ditulis dalam Markdown (##, **, -, [teks](url)). Kotak teks biasa tidak
+        merender Markdown, jadi bersihkan jadi teks yang enak dibaca: judul jadi baris biasa, **tebal**
+        tanpa bintang, poin jadi '•', tautan jadi 'teks (url)'."""
+        out = []
+        for raw in (md or "").splitlines():
+            s = raw.rstrip()
+            s = re.sub(r"`([^`]*)`", r"\1", s)                       # `kode` -> kode
+            s = re.sub(r"\*\*([^*]+)\*\*", r"\1", s)                  # **tebal** -> tebal
+            s = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"\1", s)         # *miring* -> miring
+            s = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1 (\2)", s)     # [teks](url) -> teks (url)
+            st = s.lstrip()
+            lead = s[:len(s) - len(st)]
+            if st.startswith("#"):
+                out.append("")                                       # baris kosong sebelum judul
+                out.append(st.lstrip("#").strip().upper())           # judul jadi HURUF BESAR biar menonjol
+            elif st.startswith("> "):
+                out.append(lead + st[2:])
+            elif st.startswith("- ") or st.startswith("* "):
+                out.append(lead + "• " + st[2:])
+            else:
+                out.append(s)
+        return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
 
     def _do_update(self):
         info = self._upd_info
