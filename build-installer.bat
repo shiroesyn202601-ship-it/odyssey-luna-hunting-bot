@@ -5,6 +5,8 @@ rem Build dilakukan ke build\installer-dist (terpisah), jadi dist\ beserta data 
 setlocal
 cd /d "%~dp0"
 set VER=%~1
+rem Tanpa argumen: ambil versi dari lunabot\version.py (sumber tunggal nomor versi).
+if "%VER%"=="" for /f "usebackq delims=" %%v in (`python -c "from lunabot.version import __version__; print(__version__)"`) do set VER=%%v
 if "%VER%"=="" set VER=1.0.0
 
 set ISCC=%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe

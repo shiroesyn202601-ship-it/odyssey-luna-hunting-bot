@@ -1,9 +1,13 @@
 """Luna Hunting Bot - aplikasi Windows (UI)."""
 import copy
 import logging
+import os
 import queue
 import sys
+import tempfile
+import threading
 import time
+import webbrowser
 from pathlib import Path
 from tkinter import messagebox
 
@@ -13,7 +17,8 @@ import tkinter as tk
 
 from PIL import Image, ImageTk
 
-from lunabot import accounts, avoid, captcha, config, instance
+from lunabot import accounts, avoid, captcha, config, instance, update
+from lunabot.version import __version__
 from lunabot.screen import set_dpi_aware
 from lunabot.idle_watch import IdleWatch, MouseWatch
 from lunabot.worker import BotWorker
@@ -560,6 +565,7 @@ class App(ctk.CTk):
         self._build_general_tab(gen_tab)
         # wrap the mode info to the panel width so it is not cut off on small windows
         gen_tab.bind("<Configure>", lambda e: self.mode_info.configure(wraplength=max(250, e.width - 60)), add="+")
+        self._build_update_tab(tabs.add("⟳  Update"))
         log_tab = tabs.add("☰  Log")
         self.log_box = ctk.CTkTextbox(log_tab, font=ctk.CTkFont(family="Consolas", size=12), corner_radius=8,
                                       border_width=1)
@@ -1593,6 +1599,115 @@ class App(ctk.CTk):
             self._preview_img = ctk.CTkImage(light_image=img, dark_image=img, size=(pw, ph))
             self.preview.configure(image=self._preview_img, text="")
         self.after(80, self.refresh_preview)
+
+    # ---------- cek & pasang update dari GitHub Releases ----------
+    def _build_update_tab(self, tab):
+        self._hint(tab, "Bandingkan versi aplikasi ini dengan rilis terbaru di GitHub. Kalau ada yang lebih baru, "
+                        "tekan “Update sekarang” untuk mengunduh & memasang — aplikasi akan tertutup saat "
+                        "memasang, jadi hentikan dulu bot yang sedang berburu.").pack(anchor="w", pady=(2, 6))
+        box = ctk.CTkFrame(tab, fg_color=SURFACE2, corner_radius=8)
+        box.pack(fill="x", pady=(0, 8))
+        ctk.CTkLabel(box, text=f"Versi terpasang:  {__version__}", font=F(14, "bold")).pack(
+            anchor="w", padx=12, pady=(10, 2))
+        self.upd_latest_lbl = ctk.CTkLabel(box, text="Versi terbaru:  (mengecek…)", font=F(13), text_color=MUTED)
+        self.upd_latest_lbl.pack(anchor="w", padx=12, pady=(0, 10))
+        row = ctk.CTkFrame(tab, fg_color="transparent")
+        row.pack(fill="x")
+        self.upd_check_btn = ctk.CTkButton(row, text="Cek update", width=120, height=30, corner_radius=10,
+                                           fg_color=SURFACE2, hover_color=BORDER, border_width=1, border_color=BORDER,
+                                           font=F(12, "bold"), command=self._check_update_async)
+        self.upd_check_btn.pack(side="left")
+        self.upd_update_btn = ctk.CTkButton(row, text="⬇  Update sekarang", width=170, height=30, corner_radius=10,
+                                            fg_color=GREEN, hover_color="#1c8f4e", font=F(12, "bold"),
+                                            command=self._do_update, state="disabled")
+        self.upd_update_btn.pack(side="left", padx=8)
+        ctk.CTkButton(row, text="Buka halaman rilis", width=150, height=30, corner_radius=10, fg_color="transparent",
+                      hover_color=SURFACE2, border_width=1, border_color=BORDER, font=F(12),
+                      command=lambda: webbrowser.open(update.RELEASES_PAGE)).pack(side="left")
+        self.upd_status = ctk.CTkLabel(tab, text="", font=F(11), text_color=MUTED)
+        self.upd_status.pack(anchor="w", pady=(8, 2))
+        ctk.CTkLabel(tab, text="Catatan rilis terbaru (apa saja yang berubah):", font=F(11, "bold"),
+                     text_color=MUTED).pack(anchor="w", pady=(4, 2))
+        self.upd_notes = ctk.CTkTextbox(tab, font=F(12), corner_radius=8, border_width=1)
+        self.upd_notes.pack(fill="both", expand=True)
+        self.upd_notes.configure(state="disabled")
+        self._upd_info = None
+        self.after(1200, self._check_update_async)      # cek otomatis sekali saat aplikasi dibuka
+
+    def _check_update_async(self):
+        self.upd_check_btn.configure(state="disabled")
+        self.upd_latest_lbl.configure(text="Versi terbaru:  (mengecek…)", text_color=MUTED)
+        threading.Thread(target=self._check_update_worker, daemon=True).start()
+
+    def _check_update_worker(self):
+        try:
+            info, err = update.check_latest(), None
+        except Exception as e:
+            info, err = None, str(e)
+        self.after(0, lambda: self._check_update_done(info, err))
+
+    def _check_update_done(self, info, err):
+        self.upd_check_btn.configure(state="normal")
+        if not info:
+            self.upd_latest_lbl.configure(text="Versi terbaru:  gagal cek (periksa koneksi internet)", text_color=AMBER)
+            self.upd_status.configure(text=(f"Detail: {err}" if err else ""), text_color=MUTED)
+            return
+        self._upd_info = info
+        if update.is_newer(info["version"], __version__):
+            self.upd_latest_lbl.configure(text=f"Versi terbaru:  {info['version']}   —   ADA UPDATE!",
+                                          text_color=GREEN)
+            self.upd_update_btn.configure(state="normal" if info.get("url") else "disabled")
+            self.upd_status.configure(
+                text=("" if info.get("url") else "Installer tidak ditemukan di rilis — pakai tombol halaman rilis."),
+                text_color=MUTED)
+        else:
+            self.upd_latest_lbl.configure(text=f"Versi terbaru:  {info['version']}   (sudah versi terbaru ✓)",
+                                          text_color=MUTED)
+            self.upd_update_btn.configure(state="disabled")
+            self.upd_status.configure(text="")
+        self.upd_notes.configure(state="normal")
+        self.upd_notes.delete("1.0", "end")
+        self.upd_notes.insert("1.0", (info.get("notes") or "(tidak ada catatan rilis)").strip())
+        self.upd_notes.configure(state="disabled")
+
+    def _do_update(self):
+        info = self._upd_info
+        if not info or not info.get("url"):
+            return
+        if not messagebox.askyesno("Update", f"Unduh & pasang versi {info['version']} sekarang?\n\n"
+                                   "Aplikasi akan tertutup saat memasang. Pastikan bot tidak sedang berburu, dan "
+                                   "tutup dulu window Luna Hunting Bot lain kalau ada."):
+            return
+        self.upd_update_btn.configure(state="disabled")
+        self.upd_check_btn.configure(state="disabled")
+        threading.Thread(target=self._do_update_worker, args=(info,), daemon=True).start()
+
+    def _do_update_worker(self, info):
+        dest = str(Path(tempfile.gettempdir()) / f"LunaHuntingBot-Setup-{info['version']}.exe")
+
+        def prog(done, total):
+            txt = f"Mengunduh… {done * 100 // total}%" if total else f"Mengunduh… {done // 1024} KB"
+            self.after(0, lambda: self.upd_status.configure(text=txt, text_color=MUTED))
+
+        try:
+            update.download(info["url"], dest, progress=prog)
+        except Exception as e:
+            self.after(0, lambda: (self.upd_status.configure(text=f"Gagal mengunduh: {e}", text_color=RED),
+                                   self.upd_update_btn.configure(state="normal"),
+                                   self.upd_check_btn.configure(state="normal")))
+            return
+        self.after(0, lambda: self._launch_installer(dest))
+
+    def _launch_installer(self, path):
+        self.upd_status.configure(text="Membuka installer… aplikasi akan ditutup.", text_color=GREEN)
+        try:
+            os.startfile(path)
+        except Exception as e:
+            self.upd_status.configure(text=f"Gagal membuka installer: {e}", text_color=RED)
+            self.upd_update_btn.configure(state="normal")
+            self.upd_check_btn.configure(state="normal")
+            return
+        self.after(900, self.on_close)      # tutup app supaya installer bisa menimpa file program
 
     def on_close(self):
         self.worker.send("quit")
