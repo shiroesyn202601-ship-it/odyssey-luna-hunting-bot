@@ -102,6 +102,7 @@ class BotWorker(threading.Thread):
                     hp, mp = self.bot.read_bars(frame)
                     self.bot.stats.update(hp=hp, mp=mp, target=self.bot.has_target(frame))
                     self.bot.read_exp(frame, track=False)
+                    self.bot.read_vitals_text(frame)    # exact HP/MP numbers + EXP % (OCR), also when idle
                     self.bot.detect_in_game(frame)      # buttons in the app are enabled by this
                     last_preview = time.time()
                 elif self.bot and self.show_preview and time.time() - self.bot._preview_at >= PREVIEW_INTERVAL:

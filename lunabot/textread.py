@@ -100,6 +100,71 @@ def char_name(frame, hp_bar):
     return max(words, key=len, default="")
 
 
+_AMOUNT_RE = re.compile(r"([0-9][0-9.,]*)\s*/\s*([0-9][0-9.,]*)")
+_PCT_RE = re.compile(r"([0-9]{1,3})[.,]([0-9]{1,2})\s*%")
+_DIGIT_FIX = str.maketrans("OoIlBsS", "0011855")
+
+
+def _digits(s):
+    return re.sub(r"[^0-9]", "", s.translate(_DIGIT_FIX))
+
+
+def bar_amount(frame, region):
+    """OCR the "cur / max" numbers printed on a bar (HP/MP), e.g. "35273 / 35273".
+    Returns (current, maximum) as ints with current<=maximum, or None when not readable."""
+    if frame is None or not region:
+        return None
+    x, y, w, h = (int(v) for v in region)
+    pad = max(6, int(h * 0.9))                   # numbers can sit a touch above/below the colored fill
+    c = frame[max(0, y - pad):y + h + pad, max(0, x):x + w]
+    if c.size == 0:
+        return None
+    for s in (3, 4):
+        b = cv2.resize(c, None, fx=s, fy=s, interpolation=cv2.INTER_CUBIC)
+        b = cv2.copyMakeBorder(_sharpen(b), 18, 18, 18, 18, cv2.BORDER_REPLICATE)
+        for text in ocr_lines(b):
+            m = _AMOUNT_RE.search(text)
+            if m:
+                cur, mx = _digits(m.group(1)), _digits(m.group(2))
+                if cur and mx and int(cur) <= int(mx) and int(mx) > 0:
+                    return int(cur), int(mx)
+    return None
+
+
+_PCT_ANY = re.compile(r"([0-9]{1,3})[.,]([0-9]{1,2})\s*(%?)")
+
+
+def percent_near(frame, region, hint=None, up=2.4, side=1.2):
+    """OCR a percentage with decimals, e.g. "47.65%", in/around a bar region (the EXP text may sit on the bar
+    or just above it). The "%" glyph often fails OCR, so a bare decimal is accepted too; when `hint` (0..1, the
+    bar-fill estimate) is given, the decimal closest to it wins and a far-off reading is rejected (avoids
+    grabbing an unrelated number). Returns a float percent (0..100) or None."""
+    if frame is None or not region:
+        return None
+    x, y, w, h = (int(v) for v in region)
+    gy, gx = int(h * up) + 8, int(w * side)
+    c = frame[max(0, y - gy):y + h + gy, max(0, x - gx):x + w + gx]
+    if c.size == 0:
+        return None
+    cands = []                                   # (value, had_percent_sign)
+    for s in (3, 4):
+        b = cv2.resize(c, None, fx=s, fy=s, interpolation=cv2.INTER_CUBIC)
+        b = cv2.copyMakeBorder(_sharpen(b), 18, 18, 18, 18, cv2.BORDER_REPLICATE)
+        for text in ocr_lines(b):
+            for m in _PCT_ANY.finditer(text.translate(_DIGIT_FIX)):
+                val = float(f"{m.group(1)}.{m.group(2)}")
+                if 0 <= val <= 100:
+                    cands.append((val, bool(m.group(3))))
+    if not cands:
+        return None
+    if hint is not None:
+        h100 = hint * 100
+        val, _ = min(cands, key=lambda c: (abs(c[0] - h100), not c[1]))
+        return val if abs(val - h100) <= 6 else None   # sanity: must be near the bar estimate
+    pct = [v for v, sign in cands if sign]
+    return pct[0] if pct else cands[0][0]
+
+
 _LVL_RE = re.compile(r"[LI1l][vVyY]\s*\.?\s*([0-9OoIl]{1,3})\s*(.*)")
 _LVL_LEAK = re.compile(r"^\s*[LI1l][vVyY]\s*\.?\s*[0-9OoIl]{0,3}\s*")
 

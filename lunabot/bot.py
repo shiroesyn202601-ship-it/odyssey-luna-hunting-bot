@@ -411,6 +411,45 @@ class HuntingBot:
         self.stats["exp"] = value
         return value
 
+    def read_vitals_text(self, frame):
+        """Throttled OCR of the exact numbers on the HUD: HP/MP "cur / max" printed on their bars, and the
+        EXP percentage (more precise than the bar-fill estimate). Fills stats hp_text/mp_text/exp_pct.
+        Best-effort: when a value is not readable the old bar-based value stays. Runs ~every 2.5 s."""
+        now = time.time()
+        if now < getattr(self, "_vitals_text_at", 0.0):
+            return
+        self._vitals_text_at = now + 2.5
+        for key, reg in (("hp", self.regions.get("hp_bar")), ("mp", self.regions.get("mp_bar"))):
+            amt = textread.bar_amount(frame, reg)
+            if amt:
+                self.stats[key + "_text"] = "%s / %s" % (f"{amt[0]:,}".replace(",", "."),
+                                                         f"{amt[1]:,}".replace(",", "."))
+                self.stats[key + "_amt"] = amt
+        hint = self.stats.get("exp")                 # bar-fill estimate; the exact text should be near it
+        pct = textread.percent_near(frame, self.regions.get("exp_bar"), hint=hint)
+        if pct is None and self.regions.get("mp_bar"):   # fallback: the "47.65%" text sits just under the MP bar
+            x, y, w, h = (int(v) for v in self.regions["mp_bar"])
+            pct = textread.percent_near(frame, (x, y + h, w, max(10, int(h * 1.6))), hint=hint, up=1.2, side=0.5)
+        if pct is not None:
+            self.stats["exp_pct"] = pct              # exact EXP %, read from the game's own text
+        if now >= getattr(self, "_vitals_diag_at", 0.0):
+            self._vitals_diag_at = now + 10.0
+            self._save_vitals_diag(frame)
+
+    def _save_vitals_diag(self, frame):
+        """Diagnostic: the frame with the HP/MP/EXP regions the OCR reads, to check placement on the real game."""
+        try:
+            from .config import CAPTCHA_ROOT
+            vis = frame.copy()
+            for name, color in (("hp_bar", (0, 0, 255)), ("mp_bar", (255, 128, 0)), ("exp_bar", (0, 200, 255))):
+                reg = self.regions.get(name)
+                if reg:
+                    x, y, w, h = (int(v) for v in reg)
+                    cv2.rectangle(vis, (x, y), (x + w, y + h), color, 1)
+            cv2.imwrite(str(CAPTCHA_ROOT / "kalib-vitals.png"), vis)
+        except Exception:
+            pass
+
     def target_hp(self, frame):
         reg = self.regions.get("target_bar")
         return vision.bar_ratio(frame, reg, self.colors["target_bar"]) if reg else 0.0
@@ -642,7 +681,7 @@ class HuntingBot:
         and Tab afterwards picks the nearest monster, maybe another one -> such buffs wait until it is dead."""
         now = time.time()
         bo = self.cfg.get("buff_options") or {}
-        pre_key = str(bo.get("pre_key", "F1") or "").strip()
+        default_target = str(bo.get("pre_key", "F1") or "F1").strip()    # kompat lama
         pre_delay = float(bo.get("pre_delay", 0.1))
         check_active = bool(bo.get("check_active", True))
         if fighting:                    # buffs only before a fight / after a kill, never in the middle of one
@@ -665,7 +704,9 @@ class HuntingBot:
                         self.buff_ready_at[i] = now + float(b.get("interval", 300))
                         log.info("Buff [%s] masih aktif -> tidak dipasang ulang", b["key"])
                         return True
-                use_pre = bool(pre_key) and b.get("pre", True)   # this buff presses the pre-key (F1) first?
+                # target buff: F1 = diri sendiri, F2..F7 = anggota party ke-1..6 (pilih dulu sebelum buff)
+                target_key = str(b.get("target", default_target) or default_target).strip()
+                use_pre = bool(b.get("target_on", b.get("pre", True))) and bool(target_key)
                 self._wait_action_gap()
                 now = time.time()
                 learn = first and check_active and b["key"] not in self._buff_tpl
@@ -675,11 +716,12 @@ class HuntingBot:
                     before, bar_geom = self._buff_region(fr)
                     if bar_geom:
                         self._save_buff_diag(fr, bar_geom)
-                if use_pre:             # e.g. F1 = select yourself first, so the buff lands on you
-                    self.press(pre_key, "Pilih diri sendiri (untuk buff)")
+                if use_pre:             # pilih target dulu (F1 = diri sendiri), supaya buff kena ke sasaran itu
+                    who = "diri sendiri" if target_key.upper() == "F1" else f"anggota party ({target_key})"
+                    self.press(target_key, f"Pilih {who} (untuk buff)")
                     time.sleep(pre_delay)
                 iv = float(b.get("interval", 300))
-                log.info("Buff [%s]%s (tiap %s)", b["key"], f" setelah [{pre_key}]" if use_pre else "",
+                log.info("Buff [%s]%s (tiap %s)", b["key"], f" target [{target_key}]" if use_pre else "",
                          f"{iv / 60:.0f} menit" if iv >= 60 else f"{iv:.0f} dtk")
                 self.press(b["key"], "Buff")
                 self._skill_at = time.time()
@@ -1800,6 +1842,7 @@ class HuntingBot:
         hp, mp = self.read_bars(frame)
         self.stats.update(hp=hp, mp=mp)
         self.read_exp(frame)
+        self.read_vitals_text(frame)        # exact HP/MP numbers + EXP % from the HUD text (OCR, throttled)
         now = time.time()
         self._detect_hit(hp, now)
         if self.acfg.get("enabled", True):
