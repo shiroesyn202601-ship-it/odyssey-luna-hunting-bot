@@ -3,6 +3,9 @@
 Bot hunting untuk Odyssey Luna (https://play.odysseyluna.com/) dengan tampilan aplikasi Windows.
 
 ## Cara install (PC baru)
+Installer selalu **lengkap & versi terbaru** — tidak perlu memasang versi lama dulu, dan nomor versi boleh loncat
+(dari versi berapa pun langsung ke yang terbaru).
+
 1. Pasang **Google Chrome** kalau belum ada (https://www.google.com/chrome/).
 2. Buka https://github.com/shiroesyn202601-ship-it/odyssey-luna-hunting-bot/releases/latest lalu download
    **`LunaHuntingBot-Setup-<versi>.exe`** di bagian *Assets*.
@@ -10,7 +13,8 @@ Bot hunting untuk Odyssey Luna (https://play.odysseyluna.com/) dengan tampilan a
    Kalau muncul "Windows protected your PC", klik **More info → Run anyway** (installer belum bertanda tangan digital).
 4. Buka **Luna Hunting Bot** dari Desktop / Start Menu.
 
-Update: download installer versi terbaru lalu jalankan lagi. Pengaturan & akun tidak hilang.
+Update (sudah ada versi lama): download installer terbaru lalu jalankan **di atas** yang lama (tidak perlu uninstall).
+Pengaturan, akun, dan browser-profile tidak hilang.
 
 ## Fitur
 - Pilih monster terdekat otomatis (Tab), pakai skill sesuai prioritas & cooldown.
