@@ -204,12 +204,14 @@ class App(ctk.CTk):
     _emoji_cache = {}
 
     @classmethod
-    def _emoji_image(cls, ch, size=22):
+    def _emoji_image(cls, ch, size=22, dim=False):
         """Full-color emoji rendered to a CTkImage (Tkinter itself only draws emoji monochrome).
 
         Uses Segoe UI Emoji (seguiemj.ttf) with embedded_color=True so the glyphs keep their
-        real colors, matching the mockup. Cached per (char, size)."""
-        key = (ch, size)
+        real colors, matching the mockup. With dim=True the glyph is turned greyscale and faded,
+        so a disabled button's icon reads as disabled too (CTk greys the text but not the image).
+        Cached per (char, size, dim)."""
+        key = (ch, size, dim)
         if key in cls._emoji_cache:
             return cls._emoji_cache[key]
         img = None
@@ -225,6 +227,11 @@ class App(ctk.CTk):
             if bbox:
                 canvas = canvas.crop(bbox)
             canvas = canvas.resize((size, size), Image.LANCZOS)
+            if dim:
+                r, g, b, al = canvas.split()
+                grey = Image.merge("RGB", (r, g, b)).convert("L")          # monochrome
+                al = al.point(lambda p: int(p * 0.45))                     # faded
+                canvas = Image.merge("RGBA", (grey, grey, grey, al))
             img = ctk.CTkImage(light_image=canvas, dark_image=canvas, size=(size, size))
         except Exception:
             img = None
@@ -433,15 +440,19 @@ class App(ctk.CTk):
         ghost = dict(height=52, corner_radius=9, fg_color=SURFACE, hover_color=SURFACE2, border_width=1,
                      border_color=BORDER, font=F(10, "bold"), text_color=TEXT, compound="top")
         ic = 20  # colored-emoji icon size (rendered via Pillow, kept as CTkImage refs below)
-        self._ic_hide = self._emoji_image("🙈", ic)   # Sembunyikan
-        self._ic_show = self._emoji_image("👁️", ic)   # Tampilkan
-        self.btn_open = ctk.CTkButton(row, text="Buka Game", image=self._emoji_image("🖥️", ic),
+        # each icon: (bright, dimmed-monochrome) — _update_buttons swaps to the dim one when disabled
+        self._ic_open = (self._emoji_image("🖥️", ic), self._emoji_image("🖥️", ic, dim=True))
+        self._ic_cal = (self._emoji_image("🎯", ic), self._emoji_image("🎯", ic, dim=True))
+        self._ic_reset = (self._emoji_image("🔄", ic), self._emoji_image("🔄", ic, dim=True))
+        self._ic_hide = (self._emoji_image("🙈", ic), self._emoji_image("🙈", ic, dim=True))   # Sembunyikan
+        self._ic_show = (self._emoji_image("👁️", ic), self._emoji_image("👁️", ic, dim=True))   # Tampilkan
+        self.btn_open = ctk.CTkButton(row, text="Buka Game", image=self._ic_open[0],
                                       command=self.open_game, **ghost)
-        self.btn_cal = ctk.CTkButton(row, text="Kalibrasi", image=self._emoji_image("🎯", ic),
+        self.btn_cal = ctk.CTkButton(row, text="Kalibrasi", image=self._ic_cal[0],
                                      command=lambda: self.worker.send("calibrate"), **ghost)
-        self.btn_vis = ctk.CTkButton(row, text="Sembunyikan", image=self._ic_hide,
+        self.btn_vis = ctk.CTkButton(row, text="Sembunyikan", image=self._ic_hide[0],
                                      command=self.toggle_window, **ghost)
-        self.btn_reset = ctk.CTkButton(row, text="Reset", image=self._emoji_image("🔄", ic),
+        self.btn_reset = ctk.CTkButton(row, text="Reset", image=self._ic_reset[0],
                                        command=lambda: self.worker.send("reset_stats"), **ghost)
         btns = [self.btn_open, self.btn_cal, self.btn_vis, self.btn_reset]
         self.btn_new = None
@@ -626,6 +637,27 @@ class App(ctk.CTk):
     def _config_cols(frame, cols):
         for i, (_, ms, wt) in enumerate(cols):
             frame.grid_columnconfigure(i, weight=wt, minsize=ms)
+
+    @staticmethod
+    def _autohide_sb(sf):
+        """Hide a CTkScrollableFrame's vertical scrollbar (and reclaim its width) while all the
+        content fits, so a short list no longer leaves an empty scrollbar gutter on the right."""
+        def check(_=None):
+            try:
+                cv = sf._parent_canvas
+                sb = sf._scrollbar
+                cv.update_idletasks()
+                bbox = cv.bbox("all")
+                need = bool(bbox) and (bbox[3] - bbox[1]) > cv.winfo_height() + 1
+                (sb.grid if need else sb.grid_remove)()
+            except Exception:
+                pass
+        sf.bind("<Configure>", check, add="+")
+        try:
+            sf._parent_canvas.bind("<Configure>", check, add="+")
+        except Exception:
+            pass
+        sf.after(120, check)
 
     def _build_skill_tab(self, tab):
         head = ctk.CTkFrame(tab, fg_color="transparent")
@@ -895,6 +927,7 @@ class App(ctk.CTk):
 
         # --- Akun ---
         self._build_accounts(pages["Akun"])
+        self._autohide_sb(pages["Akun"])
 
         # --- Tampilan ---
         pg = pages["Tampilan"]
@@ -1044,8 +1077,10 @@ class App(ctk.CTk):
                      text_color=MUTED).pack(anchor="w", padx=6, pady=(6, 2))
 
     # ----- accounts (auto login) -----
-    _ACC_COLS = (("⠿", 18), ("#", 16), ("USERNAME", 82), ("PASSWORD", 54), ("SERVER", 60), ("KAR.", 42),
-                 ("CH.", 42), ("", 22))
+    # (title, minsize, weight) — USERNAME/PASSWORD/SERVER stretch to fill the row (no empty gap on the right),
+    # SERVER/KAR/CH kept wide enough that the dropdown value + arrow never clips.
+    _ACC_COLS = (("⠿", 20, 0), ("#", 18, 0), ("USERNAME", 96, 3), ("PASSWORD", 78, 2),
+                 ("SERVER", 80, 1), ("KAR.", 54, 0), ("CH.", 54, 0), ("", 30, 0))
 
     def _build_accounts(self, parent):
         data = accounts.load()
@@ -1062,8 +1097,9 @@ class App(ctk.CTk):
         box.winfo_children()[-1].configure(wraplength=self._wrap - 60, font=F(11))
         head = ctk.CTkFrame(box, fg_color="transparent")
         head.pack(fill="x", padx=8)
-        for i, (t, w) in enumerate(self._ACC_COLS):
-            ctk.CTkLabel(head, text=t, width=w, font=F(9, "bold"), text_color=MUTED).grid(row=0, column=i, padx=2)
+        self._config_cols(head, self._ACC_COLS)
+        for i, (t, w, _) in enumerate(self._ACC_COLS):
+            ctk.CTkLabel(head, text=t, font=F(9, "bold"), text_color=MUTED).grid(row=0, column=i, padx=2, sticky="ew")
         self.acc_box = ctk.CTkFrame(box, fg_color="transparent")
         self.acc_box.pack(fill="x", padx=8)
         self.acc_rows = []
@@ -1083,31 +1119,32 @@ class App(ctk.CTk):
         a = a or {"username": "", "password": "", "server": 1, "character": 1, "channel": 1}
         row = ctk.CTkFrame(self.acc_box, fg_color="transparent")
         row.pack(fill="x", pady=2)
-        widths = [w for _, w in self._ACC_COLS]
+        self._config_cols(row, self._ACC_COLS)
+        widths = [ms for _, ms, _ in self._ACC_COLS]
         grip = ctk.CTkLabel(row, text="⠿", width=widths[0], font=F(14, "bold"), text_color=MUTED, cursor="hand2")
         grip.grid(row=0, column=0, padx=2)
         num = ctk.CTkLabel(row, text="", width=widths[1], font=F(13, "bold"))
         num.grid(row=0, column=1, padx=2)
         user = ctk.CTkEntry(row, width=widths[2], height=28, border_width=1, placeholder_text="username")
         user.insert(0, a["username"])
-        user.grid(row=0, column=2, padx=2)
+        user.grid(row=0, column=2, padx=2, sticky="ew")
         pw = ctk.CTkEntry(row, width=widths[3], height=28, border_width=1, show="•", placeholder_text="password")
         pw.insert(0, a["password"])
-        pw.grid(row=0, column=3, padx=2)
+        pw.grid(row=0, column=3, padx=2, sticky="ew")
         opt = dict(height=28, font=F(12, "bold"), dynamic_resizing=False)
         server = ctk.CTkOptionMenu(row, width=widths[4], values=["1 SG", "2 ID", "3 TH"], **opt)
         server.set(["1 SG", "2 ID", "3 TH"][a["server"] - 1])
-        server.grid(row=0, column=4, padx=2)
+        server.grid(row=0, column=4, padx=2, sticky="ew")
         char = ctk.CTkOptionMenu(row, width=widths[5], values=[str(i) for i in range(1, 6)], **opt)
         char.set(str(a["character"]))
-        char.grid(row=0, column=5, padx=2)
+        char.grid(row=0, column=5, padx=2, sticky="ew")
         chan = ctk.CTkOptionMenu(row, width=widths[6], values=["1", "2", "3"], **opt)
         chan.set(str(a["channel"]))
-        chan.grid(row=0, column=6, padx=2)
+        chan.grid(row=0, column=6, padx=2, sticky="ew")
         r = {"frame": row, "grip": grip, "num": num, "user": user, "pw": pw, "server": server, "char": char,
              "chan": chan}
         ctk.CTkButton(row, text="✕", width=widths[7], height=28, fg_color="transparent", hover_color="#5a2a3a",
-                      command=lambda: self._remove_account_row(r)).grid(row=0, column=7, padx=2)
+                      text_color=RED, command=lambda: self._remove_account_row(r)).grid(row=0, column=7, padx=2)
         grip.bind("<ButtonPress-1>", lambda e, rr=r: self._acc_drag_start(rr))
         grip.bind("<B1-Motion>", lambda e, rr=r: self._acc_drag_motion(rr, e))
         grip.bind("<ButtonRelease-1>", lambda e, rr=r: self._acc_drag_end(rr))
@@ -1684,12 +1721,17 @@ class App(ctk.CTk):
         self._btn_states = states
         text, on, color, hover = main
         self.btn_main.configure(text=text, state="normal" if on else "disabled", fg_color=color, hover_color=hover)
-        self.btn_open.configure(state="normal" if states["open"] else "disabled")
-        self.btn_cal.configure(state="normal" if states["cal"] else "disabled")
+        self.btn_open.configure(state="normal" if states["open"] else "disabled",
+                                image=self._ic_open[0 if states["open"] else 1])
+        self.btn_cal.configure(state="normal" if states["cal"] else "disabled",
+                               image=self._ic_cal[0 if states["cal"] else 1])
         vis_on, vis_text = states["vis"]
-        self.btn_vis.configure(text=vis_text, image=self._ic_show if hidden else self._ic_hide,
-                               state="normal" if vis_on or hidden else "disabled")
-        self.btn_reset.configure(state="normal" if states["reset"] else "disabled")
+        vis_enabled = vis_on or hidden
+        vis_icon = (self._ic_show if hidden else self._ic_hide)[0 if vis_enabled else 1]
+        self.btn_vis.configure(text=vis_text, image=vis_icon,
+                               state="normal" if vis_enabled else "disabled")
+        self.btn_reset.configure(state="normal" if states["reset"] else "disabled",
+                                 image=self._ic_reset[0 if states["reset"] else 1])
 
     def open_big_preview(self):
         if self._big and self._big.winfo_exists():
