@@ -91,7 +91,7 @@ def char_name(frame, hp_bar):
     if c is None:
         return ""
     words = []
-    for s in (2, 3):
+    for s in (2, 3, 4):           # 4x added: some names (e.g. "Naotsugu") only read whole at the larger size
         for line in ocr_lines(cv2.resize(c, None, fx=s, fy=s, interpolation=cv2.INTER_CUBIC)):
             for w in re.split(r"\s+", line):
                 w = re.sub(r"[^A-Za-z0-9_]", "", w)
@@ -100,20 +100,51 @@ def char_name(frame, hp_bar):
     return max(words, key=len, default="")
 
 
+_LVL_RE = re.compile(r"[LI1l][vVyY]\s*\.?\s*([0-9OoIl]{1,3})\s*(.*)")
+_LVL_LEAK = re.compile(r"^\s*[LI1l][vVyY]\s*\.?\s*[0-9OoIl]{0,3}\s*")
+
+
+def _clean_monster_name(rest):
+    """A monster name from an OCR fragment: keep only letters / space / apostrophe / hyphen, drop lone 1-letter
+    bits, and reject a reading with an unreadable character (OCR could not make out a letter -> not trustworthy)."""
+    if "�" in rest:
+        return ""
+    name = re.sub(r"[^A-Za-z' -]", " ", rest)
+    name = re.sub(r"\s+", " ", name).strip()
+    return " ".join(t for t in name.split(" ") if len(t) >= 2)
+
+
+def _sharpen(b):
+    """Unsharp mask: brings back thin strokes (e.g. the 'l' in "Blue") that upscaling blurs away -- the game font
+    is thin and outlined, and without this the OCR drops those strokes ("Blue" -> "Bue")."""
+    blur = cv2.GaussianBlur(b, (0, 0), 2)
+    return cv2.addWeighted(b, 1.7, blur, -0.7, 0)
+
+
 def target_name(line_bgr):
-    """(level, name) from the target's name line picture ("Lv. 10 Bambooboo"). Either may be ""."""
+    """(level, name) from the target's name-line picture ("Lv. 10 Bambooboo"). Either may be "". Reads the
+    picture upscaled, both sharpened and plain, and keeps the level/name that the most readings agree on.
+    Garbled fragments are dropped: lone letters, an unreadable character (replacement glyph), a merged word, and
+    a "Lv 10" that leaked into the name text. The best name wins by agreement, then by looking most like a
+    proper name (every word capitalised), then length -- so a clean reading is not beaten by a longer garbled one."""
     if line_bgr is None or line_bgr.size == 0:
         return "", ""
-    best = ("", "")
-    for s in (2, 3, 6):
-        b = cv2.resize(line_bgr, None, fx=s, fy=s, interpolation=cv2.INTER_CUBIC)
-        b = cv2.copyMakeBorder(b, 30, 30, 30, 30, cv2.BORDER_REPLICATE)
-        for text in ocr_lines(b):
-            m = re.search(r"[LI1l][vV]\s*\.?\s*([0-9OoIl]{1,3})\s*(.*)", text)
-            if not m:
-                continue
-            lv = m.group(1).translate(str.maketrans("OoIl", "0011"))
-            name = re.sub(r"[^A-Za-z' -]", "", m.group(2)).strip()
-            if len(name) > len(best[1]) or not best[0]:
-                best = (lv, name if len(name) >= len(best[1]) else best[1])
-    return best
+    lv_votes, name_votes = [], []
+    for s in (3, 4):
+        base = cv2.resize(line_bgr, None, fx=s, fy=s, interpolation=cv2.INTER_CUBIC)
+        for b in (_sharpen(base), base):
+            b = cv2.copyMakeBorder(b, 26, 26, 26, 26, cv2.BORDER_REPLICATE)
+            for text in ocr_lines(b):
+                m = _LVL_RE.search(text)
+                if m:
+                    lv_votes.append(m.group(1).translate(str.maketrans("OoIl", "0011")))
+                    rest = m.group(2)
+                else:                   # no level read here: it may have leaked into the name text -> strip it
+                    rest = _LVL_LEAK.sub("", text)
+                name = _clean_monster_name(rest)
+                if len(name) >= 3 and re.search(r"[A-Za-z]{3}", name):
+                    name_votes.append(name)
+    lv = max(set(lv_votes), key=lv_votes.count) if lv_votes else ""
+    name = max(name_votes, key=lambda n: (name_votes.count(n),
+               all(w[:1].isupper() for w in n.split()), len(n))) if name_votes else ""
+    return lv, name

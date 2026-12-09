@@ -16,6 +16,9 @@ Third kind, "Pick the one that is different." / "Pick the lit button.": only tex
 3+ symbols of which one is unlike the rest (a star among arrows, the circle with a glow): read_odd.
 Fourth kind, "Type the digit in another colour.": separate digits, one with yellow fill and red outline (the
 others red fill, yellow outline): type only that digit (read_colour_digit).
+The order sentence in the panel is also read (read_instruction, OCR): its keyword (matches / different / lit /
+colour) picks the right reader by MEANING, so a new order whose answer is not "the odd one" is not answered
+blindly; when the sentence can't be read the bot falls back to choosing the reader by layout as before.
 
 Typing: click the middle of the input box, clear it, press the digits one at a time (typed fast the game drops
 some: 3689 arrived as "36"), then read the box back before OK and retype when it differs (Solver._fill).
@@ -50,6 +53,46 @@ RETRY_AFTER = 2.0          # s before trying again after a failed reading
 CODE_FROM_TITLE = (-1, 30, 179, 53)      # code panel (x, y, w, h) from the title picture's top-left
 OK_FROM_TITLE = (71, 123)                 # OK button picture's top-left from the title picture's top-left
 TITLE_LOOSE = 0.75         # title this similar is enough when OK sits right under it (quest text over the title)
+# When the game window is made small, Chrome draws the game smaller and the frame is scaled back up to the
+# game's own size -> the title blurs and the sharp template drops below the thresholds above (0.5x window:
+# title match only 0.60), so the captcha goes undetected and the bot never answers it. Blur BOTH template and
+# frame and the match is blur-invariant again (0.5x -> 0.94); corroborate with the OK button below the title
+# so a chance match on other blue UI text is not taken for a captcha.
+TITLE_BLUR = 0.88
+OK_BLUR = 0.88
+_BLUR_SIGMA = 1.2
+
+
+def _blur(img):
+    return cv2.GaussianBlur(img, (0, 0), _BLUR_SIGMA)
+
+
+def _find_title_blurred(gray):
+    """Top-left of the captcha title found blur-against-blur (for a small, upscaled-and-blurred game window),
+    corroborated by the OK button in the band below it; None when not found or not corroborated. Tries every
+    language variant of the title template (English "Verify Captcha", Indonesian "Verifikasi Captcha", ...)."""
+    from . import autologin
+    ok = autologin._tpl("ok")
+    gb = _blur(gray)
+    best = None                                    # (score, top-left, title template)
+    for name in autologin._variant_names("captcha"):
+        cap = autologin._tpl_opt(name)
+        if cap is None or gray.shape[0] < cap.shape[0] or gray.shape[1] < cap.shape[1]:
+            continue
+        _, ts, _, cand = cv2.minMaxLoc(cv2.matchTemplate(gb, _blur(cap), cv2.TM_CCOEFF_NORMED))
+        if ts >= TITLE_BLUR and (best is None or ts > best[0]):
+            best = (ts, cand, cap)
+    if best is None:
+        return None
+    _, cand, cap = best
+    tx, ty = cand
+    y0 = min(gray.shape[0] - ok.shape[0], ty + cap.shape[0] + 20)
+    y1 = min(gray.shape[0], ty + cap.shape[0] + 170)
+    x0, x1 = max(0, tx - 30), min(gray.shape[1], tx + cap.shape[1] + 40)
+    if y1 - y0 < ok.shape[0] or x1 - x0 < ok.shape[1]:
+        return None
+    _, os, _, _ = cv2.minMaxLoc(cv2.matchTemplate(_blur(gray[y0:y1, x0:x1]), _blur(ok), cv2.TM_CCOEFF_NORMED))
+    return cand if os >= OK_BLUR else None
 
 
 def find_box(frame):
@@ -69,6 +112,8 @@ def find_box(frame):
                 ox, oy = cand[0] + OK_FROM_TITLE[0], cand[1] + OK_FROM_TITLE[1]
                 if autologin.find(gray, "ok", (ox - 3, oy - 3, ox + 34, oy + 20)) is not None:
                     loc = cand
+        if loc is None:                        # small window -> blurred title: match blur-vs-blur
+            loc = _find_title_blurred(gray)
     except FileNotFoundError:
         return None
     if loc is None:
@@ -231,6 +276,34 @@ def read_odd(frame, box):
     return {"target": None, "options": options, "best": best, "detail": detail, "kind": "beda"}
 
 
+# ---------- reading the instruction sentence ----------
+# The panel carries a short English order: "Pick the one that matches." / "Pick the one that is different." /
+# "Pick the lit button." / "Type the digit in another colour.". Reading it (OCR) lets the bot choose the right
+# reader by MEANING, not only by layout: a future order whose answer is not "the odd one" would otherwise be
+# answered wrong. The sentence sits in the panel, above the option row (buttons start at panel bottom + 25).
+_INSTR = [(r"match", "cocok"), (r"differ", "beda"), (r"\blit\b", "nyala"), (r"colou?r", "warna")]
+
+
+def read_instruction(frame, box):
+    """OCR the panel's order; return what to do: 'cocok' (pick the match) | 'beda' (pick the different one) |
+    'nyala' (pick the lit one) | 'warna' (type the odd-coloured digit) | '' (no known order read). Only
+    keywords are matched, so OCR noise from the symbols does not matter."""
+    x, y, w, h = box
+    fh, fw = frame.shape[:2]
+    strip = frame[max(0, y):min(fh, y + h + 22), max(0, x - 4):min(fw, x + w + 4)]
+    if strip.size == 0:
+        return ""
+    from . import textread
+    text = ""
+    for s in (2, 3):
+        text += " " + " ".join(textread.ocr_lines(
+            cv2.resize(strip, None, fx=s, fy=s, interpolation=cv2.INTER_CUBIC))).lower()
+    for pat, kw in _INSTR:
+        if re.search(pat, text):
+            return kw
+    return ""
+
+
 def _red_yellow(img):
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
     H, S, V = (hsv[:, :, i].astype(np.int16) for i in range(3))
@@ -280,20 +353,27 @@ def read_colour_digit(frame, box):
         ring = (m > 0) & (inner == 0)
         r, yl = red[sy:sy + sh, sx:sx + sw][ring].sum(), yellow[sy:sy + sh, sx:sx + sw][ring].sum()
         rings.append(r / max(1, r + yl))                         # share of red on the outline
-    odd = [i for i, v in enumerate(rings) if v >= 0.5]
-    normal = [i for i, v in enumerate(rings) if v < 0.5]
-    if not odd or len(normal) < 2 or len(odd) >= len(normal):
+    odd = [i for i, v in enumerate(rings) if v >= 0.5]    # outline merah  → fill kuning
+    normal = [i for i, v in enumerate(rings) if v < 0.5]  # outline kuning → fill merah
+    if not odd or not normal:
+        return None
+    # angka yg "berbeda warna" = kelompok minoritas (lebih sedikit dari mayoritas)
+    if len(odd) < len(normal) and len(normal) >= 2:
+        minority, fill_mask = odd, yellow    # fill kuning = bentuk angka
+    elif len(normal) < len(odd) and len(odd) >= 2:
+        minority, fill_mask = normal, red    # fill merah = bentuk angka
+    else:
         return None
     code, how = "", []
-    for i in odd:
+    for i in minority:
         sx, sy, sw, sh, m = syms[i]
-        fill = (yellow[sy:sy + sh, sx:sx + sw] & (m > 0)).astype(np.uint8) * 255   # yellow fill = the digit
+        fill = (fill_mask[sy:sy + sh, sx:sx + sw] & (m > 0)).astype(np.uint8) * 255
         fill = cv2.morphologyEx(fill, cv2.MORPH_OPEN, kernel)
         dg, info = _read_glyph(fill)
         code += dg
         how.append(f"angka ke-{i + 1}: {info}")
     detail = "warna lain di angka ke-%s | garis luar merah: %s | %s" % (
-        ",".join(str(i + 1) for i in odd), " ".join("%.2f" % v for v in rings), "; ".join(how))
+        ",".join(str(i + 1) for i in minority), " ".join("%.2f" % v for v in rings), "; ".join(how))
     return {"code": code, "how": "angka warna lain", "detail": detail, "guess_tpl": "-", "guess_ocr": "-",
             "digits": []}
 
@@ -719,13 +799,37 @@ class Solver:
         x, y, w, h = box
         # wide enough for the option buttons of the "pick the matching symbol" window
         win = frame[max(0, y - 45):y + 3 * h, max(0, x - 60):x + w + 60].copy()
-        captcha_log.record(win, slot=self.slot, account=(self.account or {}).get("username"),
+        pic = captcha_log.record(win, slot=self.slot, account=(self.account or {}).get("username"),
                            character=self.character(frame), code=r["code"] if code is None else code,
                            method=how or r["how"], result=result, attempt=self.tries, detail=r["detail"],
                            guess_tpl=r["guess_tpl"], guess_ocr=r["guess_ocr"], seen=seen,
                            model={"cocokkan gambar": "pilih gambar", "cari yang beda": "pilih yang beda",
                                   "angka warna lain": "angka warna lain"}.get(
                                r.get("how"), "angka"))
+        self._notify(result, r["code"] if code is None else code, pic)
+
+    def _notify(self, result, code, pic=None):
+        """Windows notification with the outcome of each try: right / wrong, and at which try."""
+        if not self.cfg.get("notify", True):
+            return
+        from . import notify
+        most = int(self.cfg.get("max_tries", 3))
+        name = getattr(self.bot, "char_name", "") or ""
+        where = notify.who(self.slot, self.account, name)
+        n = f"percobaan {self.tries}/{most}"
+        if result.startswith("Benar"):
+            title = "✅ Captcha benar" + (" (diisi manual)" if "manual" in result else f" — {n}")
+            notify.toast(title, f"{where}\nJawaban: {code}. Bot lanjut berburu.", quiet=True, image=pic)
+            return
+        title = {"Salah": "❌ Captcha salah", "Salah ketik": "❌ Captcha salah ketik",
+                 "Tidak terbaca": "⚠ Captcha tidak terbaca",
+                 "Dialog hilang (belum diisi)": "⚠ Captcha hilang sebelum diisi"}.get(result, f"Captcha: {result}")
+        what = {"Salah": f"Jawaban {code} ditolak game.", "Salah ketik": f"Kode {code} tidak masuk utuh ke kotak.",
+                "Tidak terbaca": "Kodenya tidak bisa dibaca.",
+                "Dialog hilang (belum diisi)": "Jendela captcha hilang saat dibaca."}.get(result, "")
+        nxt = ("Bot mencoba lagi." if self.tries < most else
+               "Percobaan habis — ISI CAPTCHA MANUAL sekarang (bot menunggu).")
+        notify.toast(f"{title} — {n}", f"{where}\n{what} {nxt}".strip(), image=pic)
 
     def _fill(self, box, ok, code, rounds=3):
         """Clear the input box and type the code one key at a time, then read the box back: the game sometimes
@@ -782,6 +886,28 @@ class Solver:
         if t and len(t) >= 3:
             self._round["seen"] = t
 
+    def _diag_miss(self, frame, now):
+        """The game routes the keyboard into its hidden text box (typing_active), yet no captcha window was
+        recognised. Either the player is really chatting, OR a captcha window is open but its title does not
+        match the template (window resized -> blurred frame, or a new window style). Save the frame AS THE BOT
+        SEES IT (project root, kalib-captcha-miss.png) and log it, so detection can be fixed from a real picture.
+        Throttled to once per 15 s; never raises."""
+        try:
+            check = getattr(self.bot.io, "typing_active", None)
+            if not check or not check():
+                return
+            if now - getattr(self, "_miss_at", 0.0) < 15:
+                return
+            self._miss_at = now
+            from .config import CAPTCHA_ROOT
+            p = CAPTCHA_ROOT / "kalib-captcha-miss.png"
+            if frame is not None and frame.size:
+                cv2.imwrite(str(p), frame)
+            log.warning("Kotak teks game aktif tapi jendela captcha TIDAK dikenali (judul 'Verify Captcha' tidak "
+                        "cocok dengan template). Jika ini captcha, kirim gambar: %s", p)
+        except Exception:
+            pass
+
     def check(self, frame):
         """Answer the captcha window if it is open. True when the tick is used up (the bot does nothing else
         while the window is open: hunting keys would be typed into the input box)."""
@@ -796,6 +922,7 @@ class Solver:
                 self._closed()
             self.open = False
             self.next_check = now + CHECK_EVERY
+            self._diag_miss(frame, now)        # text box has the keyboard but no captcha found? save a picture
             return False
         self.open = True
         bot = self.bot
@@ -814,10 +941,24 @@ class Solver:
 
         self.tries += 1
         bot.doing("Jawab captcha")
-        pick = read_pick(frame, box) or read_odd(frame, box)
+        want = read_instruction(frame, box)       # perintah captcha dibaca (OCR): 'cocok'/'beda'/'nyala'/'warna'/''
+        if want:
+            log.info("Captcha: perintah terbaca = %r", want)
+        # pilih-gambar: perintah menentukan urutan coba; tata-letak tetap jadi cadangan bila OCR kosong
+        if want in ("beda", "nyala"):
+            pick = read_odd(frame, box) or read_pick(frame, box)
+        elif want == "cocok":
+            pick = read_pick(frame, box) or read_odd(frame, box)
+        elif want == "warna":
+            pick = None                            # perintah angka: jangan pilih gambar
+        else:
+            pick = read_pick(frame, box) or read_odd(frame, box)
         if pick:
+            pick["detail"] = ("perintah %r | " % want if want else "") + pick["detail"]
             return self._answer_pick(frame, box, pick)
         r = read_colour_digit(frame, box) or read_code(frame, box)   # "digit in another colour" first
+        if want:
+            r["detail"] = "perintah %r | %s" % (want, r["detail"])
         self._round.update(shot=frame, box=box, r=r,
                            code_pic=cv2.cvtColor(code_area(frame, box), cv2.COLOR_BGR2GRAY).astype(np.float32))
         code, how = r["code"], r["how"]

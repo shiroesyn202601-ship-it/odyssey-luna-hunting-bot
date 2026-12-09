@@ -31,6 +31,9 @@ class BotWorker(threading.Thread):
         self.account = None       # game account this window logs in with (dict), None = log in by hand
         self.login_override = None  # {server, character, channel} picked in "Buka Game Lagi" (this window only)
         self.account_chosen = False   # picked in "Buka Game Lagi": log in even with auto login switched off
+        self.hotbar_rev = 0           # bumped when calibration auto-filled skills/buffs (UI rebuilds its tabs)
+        self._measure_pending = None  # hotbar whose real cooldowns are measured later, once hunting finds a monster
+        self._measure_passes = 0      # how many measurement passes have run (a few refine the values)
 
     @property
     def preview(self):
@@ -49,15 +52,30 @@ class BotWorker(threading.Thread):
                 self._drain_commands()
                 if self.io and not self.io.alive():
                     log.warning("Jendela game ditutup.")
+                    self._notify_closed()
                     self._close_io()
                 if self.io and getattr(self.io, "crashed", False):
                     self._after_crash()
                 if self.running and self.bot:
+                    if self._measure_pending:          # deferred: measure real cooldowns once a monster is near
+                        self._maybe_measure_cooldowns()
+                    if self.bot.last_frame is not None:   # draw the home point + radius while the map is open
+                        try:
+                            self.bot.map_overlay_tick(self.bot.last_frame)
+                        except Exception:
+                            pass
                     if self.stop_at and time.time() >= self.stop_at:
                         log.info("Durasi selesai -> bot berhenti.")
                         self._set_running(False)
+                        self.bot.stop_reason = "durasi berburu selesai"
                     elif not self.bot.step():
                         self._set_running(False)
+                        self._toast("⛔ Bot berhenti", "Alasan: " + self.explain(self.bot.stop_reason or
+                                                                                  "bot berhenti sendiri (lihat tab Log)"))
+                    elif time.time() >= getattr(self, "_map_check_at", 0.0):
+                        self._map_check_at = time.time() + 5   # still in a map? (disconnect -> login screen)
+                        if self.bot.last_frame is not None:
+                            self.bot.detect_in_game(self.bot.last_frame)
                     elif not getattr(self.bot, "char_name", "") and time.time() >= getattr(self.bot, "_name_at", 0.0):
                         self.bot.read_char_name(self.bot.grab())    # window title gets the character name
                     else:
@@ -93,7 +111,12 @@ class BotWorker(threading.Thread):
             except Exception as e:
                 log.error("Error: %s", e)
                 log.warning(traceback.format_exc())
+                was = self.running
                 self._set_running(False)
+                if self.bot:
+                    self.bot.stop_reason = f"error program: {e}"
+                if was:
+                    self._toast("⛔ Bot berhenti (error)", f"{e}")
                 time.sleep(0.5)
         self._close_io()
 
@@ -113,6 +136,7 @@ class BotWorker(threading.Thread):
             self.started_at = self.started_at or time.time()
             self.bot.reset_fight()
             self.bot.rest = self.bot.death = None
+            self.bot.stop_reason = ""
             self.status = "Berburu"
         else:
             self.stop_at = None
@@ -133,6 +157,69 @@ class BotWorker(threading.Thread):
         self.running = False
         self.status = "Game belum dibuka"
 
+    @property
+    def channel(self):
+        """Channel this window logs in to (3 = War Zone), None when unknown (logged in by hand)."""
+        return (self.login_override or self.account or {}).get("channel")
+
+    def explain(self, reason):
+        """A death in channel 3 is a death in the War Zone (other players kill): say so."""
+        bot = self.bot
+        died = "mati" in reason or (bot and bot.last_death_at and time.time() - bot.last_death_at < 20 * 60)
+        if self.channel == 3 and died:
+            return ("mati di zona perang (channel 3), kemungkinan dibunuh pemain lain — " + reason if "mati" in reason
+                    else reason + " (sebelumnya mati di zona perang, channel 3)")
+        return reason
+
+    def trouble(self):
+        """Why this window hunts nothing right now, in detail: for the auto-close notification."""
+        bot, now = self.bot, time.time()
+        if not bot:
+            return "game tidak terbuka (Chrome game tertutup)"
+        cap = getattr(bot, "captcha", None)
+        if cap and cap.open:
+            most = int(cap.cfg.get("max_tries", 3))
+            return self.explain(f"tidak bisa mengisi captcha (gagal dijawab {cap.tries}x, tidak diisi manual)"
+                                if cap.tries >= most else "captcha belum terjawab")
+        if self.autologin:
+            return self.explain("login otomatis tidak selesai (cek tab Log)")
+        out = now - getattr(bot, "_in_game_at", 0.0)
+        if getattr(bot, "_in_game_at", 0.0) and out > 60:
+            return self.explain(f"koneksi terputus — karakter keluar dari map {out / 60:.0f} menit lalu "
+                                "(layar login / pilih karakter tampil)")
+        if bot.death:
+            return self.explain("karakter mati dan tidak bangun lagi (dialog bangkit tidak selesai)")
+        if not self.running:
+            if bot.stop_reason:
+                return self.explain(bot.stop_reason)
+            return self.explain("bot di-pause (dihentikan manual)")
+        if bot.rest:
+            return self.explain("terlalu lama memulihkan HP/MP atau jalan balik ke titik berburu")
+        quiet = now - getattr(bot, "_target_seen_at", 0.0)
+        if quiet > 60:
+            return self.explain(f"karakter idle ketika bot aktif — tidak menemukan monster {quiet / 60:.0f} menit "
+                                "(salah tempat / semua monster di daftar hindari / nyangkut)")
+        return self.explain("karakter idle ketika bot aktif — menyerang tapi tidak ada monster yang mati "
+                            "(skill tidak kena? cek baris skill)")
+
+    def _toast(self, title, text):
+        """Windows notification about this game window (several windows may run: say which one)."""
+        from . import notify
+        name = getattr(self.bot, "char_name", "") if self.bot else ""
+        notify.toast(title, f"{notify.who(self.slot, self.account, name)}\n{text}")
+
+    def _notify_closed(self):
+        """The game went away without the app closing it: say what closed it."""
+        from .sysmem import low_memory_warning
+        why = getattr(self.io, "closed_why", "") or "Jendela game hilang"
+        if getattr(self.io, "crashed", False):
+            why = "Game crash (\"Aw, Snap!\")"
+        hint = ("Memori Windows hampir penuh — kemungkinan Chrome ditutup Windows. Tutup program lain."
+                if low_memory_warning() else
+                "Ditutup dari luar aplikasi (tombol X Chrome / Task Manager) atau Chrome berhenti sendiri.")
+        self._toast("⛔ Game tertutup", f"{why}{' saat berburu' if self.running else ''}. {hint} "
+                                       "Klik Buka Game untuk membuka lagi.")
+
     # ----- commands -----
     def _after_crash(self):
         """Chrome crashed ("Aw, Snap!"): load the game again (3 times at most), log in again."""
@@ -147,9 +234,14 @@ class BotWorker(threading.Thread):
             self.alert = ("Game crash berkali-kali di Chrome (\"Aw, Snap!\").\n\n" + (warn or
                           "Coba tutup program lain lalu klik Reload di halaman game."))
             log.error("Game crash %d kali -> berhenti mencoba muat ulang.", self._crashes)
+            self._toast("⛔ Game crash — berhenti", "Chrome \"Aw, Snap!\" %d kali, bot tidak memuat ulang lagi. %s"
+                        % (self._crashes, "Memori Windows hampir penuh: tutup program lain." if warn else
+                           "Klik Reload di halaman game."))
             return
         log.warning("Muat ulang game (percobaan %d/3)%s", self._crashes,
                     " - memori Windows hampir penuh, tutup program lain" if warn else "")
+        self._toast("⚠ Game crash — dimuat ulang", "Chrome \"Aw, Snap!\"%s. Muat ulang & login lagi (%d/3)."
+                    % (" (memori Windows hampir penuh)" if warn else "", self._crashes))
         time.sleep(3)
         try:
             self.io.reload_game()
@@ -190,6 +282,7 @@ class BotWorker(threading.Thread):
             return
         self.bot = HuntingBot(self.cfg, self.io)
         self.bot.live_preview = self.show_preview
+        self.bot.on_target_learned = self._on_target_learned   # persist the monster HP bar learned while hunting
         self.bot.captcha.slot, self.bot.captcha.account = self.slot, self.account   # for the captcha record
         self.status = "Pause"
         log.info("Game dibuka (%s). Login & masuk ke map, lalu klik Kalibrasi (sekali saja).", mode)
@@ -263,6 +356,8 @@ class BotWorker(threading.Thread):
         if not self.bot.calibrated:
             log.warning("Belum dikalibrasi. Klik tombol Kalibrasi dulu.")
             return
+        if not self.bot.regions.get("target_bar"):
+            log.info("Bar HP monster belum dikenal -> akan dipelajari otomatis saat ketemu monster pertama.")
         self.stop_at = time.time() + duration if duration else None
         self.autologin = None
         try:
@@ -307,12 +402,66 @@ class BotWorker(threading.Thread):
         self.status = "Kalibrasi..."
         cal = self.bot.auto_calibrate()
         self.cfg.setdefault("calibration", {})[self.io.kind] = cal
+        hb = cal.get("hotbar") or {}
+        filled = 0
+        if hb.get("skills") or hb.get("buffs"):
+            self.cfg["skills"] = [dict(s) for s in hb.get("skills") or []]
+            self.cfg["buffs"] = [dict(b) for b in hb.get("buffs") or []]
+            filled = len(self.cfg["skills"]) + len(self.cfg["buffs"])
+            self.hotbar_rev += 1
         config.save(self.cfg)
         self.bot.apply_config(self.cfg)
+        # cooldown & cast are NOT measured now (needs skills firing at a monster) -> defer to the hunt: the
+        # first time hunting has a live target, measure a few times to settle on good values.
+        self._measure_pending = ({"skills": self.cfg.get("skills") or [], "buffs": self.cfg.get("buffs") or []}
+                                 if filled else None)
+        self._measure_passes = 0
         self.status = "Pause"
-        self.info("Kalibrasi berhasil" + ("" if cal["regions"].get("mp_bar") else " (MP tidak terbaca)"))
+        self.info("Kalibrasi berhasil" + ("" if cal["regions"].get("mp_bar") else " (MP tidak terbaca)")
+                  + (f" — {len(self.cfg['skills'])} skill & {len(self.cfg['buffs'])} buff terisi dari skill bar"
+                     if filled else "")
+                  + (" — cooldown & cast diukur otomatis nanti saat berburu ketemu monster" if filled else "")
+                  + (" — bar monster dipelajari otomatis saat ketemu monster pertama" if cal.get("target_missing")
+                     else ""))
         log.info("Kalibrasi berhasil: HP=%s MP=%s Target=%s", cal["regions"]["hp_bar"],
                  cal["regions"]["mp_bar"], cal["regions"]["target_bar"])
+
+    def _on_target_learned(self, region, colors):
+        """The bot learned the monster HP bar from the first target while hunting -> keep it in the saved
+        calibration so it is not re-learned next time."""
+        cal = self.cfg.setdefault("calibration", {}).setdefault(self.io.kind, {})
+        cal.setdefault("regions", {})["target_bar"] = region
+        cal.setdefault("colors", {})["target_bar"] = colors
+        cal.pop("target_missing", None)
+        config.save(self.cfg)
+        log.info("Bar HP monster disimpan ke kalibrasi.")
+
+    MEASURE_PASSES = 2        # measure the real cooldowns this many times (while hunting) to settle the values
+
+    def _maybe_measure_cooldowns(self):
+        """While hunting: once a monster is actually targeted, fire each skill/buff once to read its real
+        cooldown. Run a few times (over one or several monsters) to settle on good values. Skipped while HP is
+        low, so the short all-skills burst -- which pauses the normal rotation for a few seconds -- does not get
+        the character killed."""
+        bot = self.bot
+        frame = bot.grab()
+        if not bot.has_target(frame):
+            return
+        hp = bot.read_bars(frame)[0]
+        if hp is not None and hp < 0.5:
+            return
+        self._measure_passes += 1
+        log.info("Ukur cooldown skill/buff (percobaan %d/%d) — menembak ke monster...",
+                 self._measure_passes, self.MEASURE_PASSES)
+        try:
+            bot.measure_hotbar(self._measure_pending)   # writes each skill's cooldown into the shared cfg dicts
+        except Exception as e:
+            log.warning("Ukur cooldown gagal: %s", e)
+        self.hotbar_rev += 1                            # UI refreshes the skill/buff tabs with measured values
+        config.save(self.cfg)
+        if self._measure_passes >= self.MEASURE_PASSES:
+            self._measure_pending = None
+            log.info("Pengukuran cooldown selesai (%d percobaan) -> nilai tersimpan.", self._measure_passes)
 
     _SECTIONS = (("skills", "skill"), ("buffs", "buff"), ("buff_options", "buff (F1)"), ("potions", "potion"),
                  ("hunt_area", "area berburu"), ("targeting", "target / anti-nyangkut"), ("timing", "jeda"),
@@ -322,6 +471,7 @@ class BotWorker(threading.Thread):
         old, self.cfg = self.cfg, cfg
         if self.bot:
             self.bot.apply_config(cfg)
+        self._measure_pending = None     # user set values by hand -> don't auto-measure over them
         log.info("Pengaturan disimpan.")
         changed = []
         for key, name in self._SECTIONS:

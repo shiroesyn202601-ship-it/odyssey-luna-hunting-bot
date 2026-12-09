@@ -16,6 +16,8 @@ from .tracker import ExpTracker
 log = logging.getLogger("lunabot")
 
 PREVIEW_INTERVAL = 0.12           # seconds between live-preview grabs while the bot waits
+MAP_FRAME_INTERVAL = 0.2          # seconds between frame refreshes while the map overlay is being watched
+                                  # (5 Hz: enough for the overlay to react; 20 Hz hammered CDP/Chrome -> lag with 2 windows)
 
 REST_DEFAULTS = {                # (no resting by sitting any more: sitting doesn't regenerate faster in this game)
     "potion_fail_count": 4,     # potion presses without the bar rising -> "potion empty"
@@ -87,9 +89,14 @@ class HuntingBot:
         self._home_pending = False
         self._after_kill = False
         self.live_preview = False       # set by the worker; off in tests
+        self.map_watch = False          # set by the UI: keep last_frame fresh while the map overlay is on
+        self._map_frame_at = 0.0
         self.activity = ""              # what the bot is doing now
         self.actions = collections.deque(maxlen=8)   # (time, key/click, why, count): chat-like list over the game
         self._preview_at = 0.0
+        self.map_view = None            # geometry of the open zone map (canvas + player pin) for the overlay, or None
+        self._map_tick_at = 0.0
+        self._map_diag_at = 0.0
         self.apply_config(cfg)
 
     # ---------- config ----------
@@ -124,6 +131,11 @@ class HuntingBot:
             if ready:                   # cast before: next cast = last cast + the (maybe changed) interval
                 ready = ready - old_buff_iv[b["key"]] + float(b.get("interval", 300))
             self.buff_ready_at.append(ready)
+        # "already active?" check: at the first cast after Start, skip a buff whose icon is still showing.
+        # Each buff's icon is learned once (the picture that appears when it is cast) and kept per character.
+        self._buff_done = [False] * len(self.buffs)     # this buff's first-cast decision made this session?
+        self._buff_tpl = self._load_buff_icons()        # key -> learned icon (grayscale), from disk
+        self._buff_diag_at = 0.0
         self.blocked_angles = []
         self.rcfg = {**REST_DEFAULTS, **(cfg.get("rest") or {})}
         self.ccfg = {**CAMERA_DEFAULTS, **(cfg.get("camera") or {})}
@@ -168,27 +180,44 @@ class HuntingBot:
 
     @property
     def calibrated(self):
-        return bool(self.regions.get("hp_bar") and self.regions.get("target_bar"))
+        # the monster HP bar is learned automatically from the first target while hunting, so it is not
+        # required up front: the player HP bar (found with the skill list) is enough to start.
+        return bool(self.regions.get("hp_bar"))
 
     # ---------- helpers ----------
     def _sleep(self, base):
         dur = max(0.0, base + random.uniform(0, self.cfg["timing"].get("humanize", 0)))
-        if not self.live_preview:
+        if not self.live_preview and not self.map_watch:
             time.sleep(dur)
             return
         end = time.time() + dur
-        while True:                      # keep the preview moving while waiting (skill cast, walking, sitting)
+        while True:                      # keep the preview / map overlay fresh while waiting (cast, walk, sit)
             now = time.time()
             if now >= end:
                 return
-            if now - self._preview_at >= PREVIEW_INTERVAL:
+            if self.live_preview and now - self._preview_at >= PREVIEW_INTERVAL:
                 self.refresh_preview()
+            if self.map_watch and now - self._map_frame_at >= MAP_FRAME_INTERVAL:
+                self._refresh_map_frame()
             time.sleep(max(0.0, min(0.05, end - time.time())))
 
     def refresh_preview(self):
         self._preview_at = time.time()
         try:
             self.preview_frame = self.io.grab_preview()
+        except Exception:
+            pass
+
+    def _refresh_map_frame(self):
+        """Refresh last_frame (the game-size frame the UI reads) while the bot is waiting, so the map overlay
+        appears / clears as soon as the map is opened / closed. Without this, during a long wait last_frame only
+        changes at the bot loop's own pace, and the circle shows up / disappears seconds late. Combined mode has
+        no live preview (the game is shown directly), so this is the only thing keeping last_frame fresh then."""
+        self._map_frame_at = time.time()
+        try:
+            self.last_frame = self.io.grab()
+            self.preview_frame = self.last_frame
+            self._preview_at = self._map_frame_at
         except Exception:
             pass
 
@@ -390,6 +419,40 @@ class HuntingBot:
         reg = self.regions.get("target_bar")
         return bool(reg) and vision.bar_ratio(frame, reg, self.colors["target_bar"]) > 0.01
 
+    TARGET_RED = [[[0, 120, 100], [10, 255, 255]], [[170, 120, 100], [180, 255, 255]]]
+
+    def _scan_target_bar(self, frame):
+        """Find the monster's HP bar: a red bar in the top-centre third of the screen. Returns
+        (region, colors) or None. Does not press anything; the caller selects a target first."""
+        h, w = frame.shape[:2]
+        bars = vision.find_bars(frame, self.TARGET_RED, (w // 3, 0, w // 3, min(220, h)))
+        if not bars:
+            return None
+        reg = inset(bars[0])
+        try:
+            cols = vision.derive_hsv_ranges(frame, reg)
+        except ValueError:
+            cols = self.TARGET_RED
+        return reg, cols
+
+    def _learn_target_bar(self, frame) -> bool:
+        """Learn where the monster HP bar is from a just-selected target, so calibration need not be done
+        next to a monster. Sets the region + colors once and returns True; a no-op once already known."""
+        if self.regions.get("target_bar"):
+            return True
+        found = self._scan_target_bar(frame)
+        if not found:
+            return False
+        self.regions["target_bar"], self.colors["target_bar"] = found
+        log.info("Bar HP monster dipelajari otomatis saat berburu: %s", self.regions["target_bar"])
+        cb = getattr(self, "on_target_learned", None)
+        if cb:
+            try:
+                cb(self.regions["target_bar"], self.colors["target_bar"])
+            except Exception:
+                pass
+        return True
+
     def char_pos(self, frame):
         if self.char:
             return self.char
@@ -452,6 +515,126 @@ class HuntingBot:
     def _action_done(self):
         self._next_action_at = time.time() + float(self.cfg["timing"].get("action_gap", 0.3))
 
+    # ---------- "is this buff still active?" (learn each buff's icon once, skip re-casting it when present) ----------
+    BUFF_MATCH_THRESH = 0.72        # template score to call a learned icon "present" in the buff bar
+    BUFF_DIFF_THRESH = 22           # per-pixel change (0-255) for the before/after diff that finds a new icon
+
+    @staticmethod
+    def _buff_key_file(key):
+        return "".join(c if c.isalnum() else "_" for c in str(key)) or "key"
+
+    def _buff_dir(self):
+        """Folder for this character's learned buff icons (next to its settings, so it survives rebuilds)."""
+        try:
+            from pathlib import Path
+            from . import config
+            return Path(config.current_path()).parent / "buff-icons"
+        except Exception:
+            return None
+
+    def _load_buff_icons(self):
+        tpl = {}
+        d = self._buff_dir()
+        if not d or not d.is_dir():
+            return tpl
+        for b in getattr(self, "buffs", []):
+            p = d / (self._buff_key_file(b["key"]) + ".png")
+            if p.exists():
+                im = cv2.imread(str(p))
+                if im is not None:
+                    tpl[b["key"]] = cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)
+        return tpl
+
+    def _buff_bar(self, frame):
+        """(x, y, w, h) of the buff-icon grid and one icon's size, from the HP bar: the grid sits just
+        right of and a little above the HP/MP bars (8 icons per row, up to 4 rows). None if no HP bar yet."""
+        hp = self.regions.get("hp_bar")
+        if not hp or frame is None:
+            return None
+        x, y, w, h = hp
+        cell = w / 6.0                              # one icon ~ 1/6 of the HP-bar width (measured on a real frame)
+        bx = int(round(x + 1.02 * w)); by = int(round(y - 0.16 * w))
+        bw = int(round(8.4 * cell)); bh = int(round(4.3 * cell))
+        H, W = frame.shape[:2]
+        bx = max(0, bx); by = max(0, by)
+        bw = min(bw, W - bx); bh = min(bh, H - by)
+        if bw < cell or bh < cell:
+            return None
+        return (bx, by, bw, bh), cell
+
+    def _buff_region(self, frame):
+        """The buff-bar area of the frame (BGR crop) and its geometry, or (None, None)."""
+        bar = self._buff_bar(frame)
+        if not bar:
+            return None, None
+        (bx, by, bw, bh), cell = bar
+        return frame[by:by + bh, bx:bx + bw].copy(), bar
+
+    def _buff_is_active(self, frame, tpl):
+        """A learned icon (tpl) is showing somewhere in the buff bar -> that buff is still active."""
+        reg, bar = self._buff_region(frame)
+        if reg is None or tpl is None:
+            return False
+        g = cv2.cvtColor(reg, cv2.COLOR_BGR2GRAY)
+        if g.shape[0] < tpl.shape[0] or g.shape[1] < tpl.shape[1]:
+            return False
+        res = cv2.matchTemplate(g, tpl, cv2.TM_CCOEFF_NORMED)
+        return float(res.max()) >= self.BUFF_MATCH_THRESH
+
+    def _learn_buff_icon(self, key, before, bar):
+        """A buff was just cast: the icon that appeared is the change between the before/after buff-bar crops.
+        Crop a cell-sized picture of it and keep it (in memory + on disk) as this buff's icon."""
+        if before is None or bar is None or key in self._buff_tpl:
+            return
+        after, _ = self._buff_region(self.grab())
+        if after is None or after.shape != before.shape:
+            return
+        c = int(round(bar[1]))
+        d = cv2.GaussianBlur(cv2.cvtColor(cv2.absdiff(before, after), cv2.COLOR_BGR2GRAY), (5, 5), 0)
+        _, th = cv2.threshold(d, self.BUFF_DIFF_THRESH, 255, cv2.THRESH_BINARY)
+        k = max(2, c // 3)
+        th = cv2.morphologyEx(th, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8))
+        n, _, stats, _ = cv2.connectedComponentsWithStats(th)
+        best = None
+        for idx in range(1, n):
+            x, y, ww, hh, area = stats[idx]
+            if area < 0.25 * c * c or not (0.5 <= ww / max(1, hh) <= 2.0):
+                continue
+            s = area - abs(ww - c) - abs(hh - c)
+            if best is None or s > best[0]:
+                best = (s, x + ww // 2, y + hh // 2)
+        if best is None:
+            return
+        cx, cy = best[1], best[2]
+        x0 = max(0, min(after.shape[1] - c, cx - c // 2))
+        y0 = max(0, min(after.shape[0] - c, cy - c // 2))
+        icon = after[y0:y0 + c, x0:x0 + c].copy()
+        self._buff_tpl[key] = cv2.cvtColor(icon, cv2.COLOR_BGR2GRAY)
+        d2 = self._buff_dir()
+        if d2:
+            try:
+                d2.mkdir(parents=True, exist_ok=True)
+                cv2.imwrite(str(d2 / (self._buff_key_file(key) + ".png")), icon)
+            except Exception:
+                pass
+        log.info("Belajar ikon buff [%s]", key)
+
+    def _save_buff_diag(self, frame, bar):
+        """Diagnostic: the whole frame with the buff-bar box drawn on it (throttled), so the region can be
+        checked against a real screenshot. Saved to the project root (survives rebuilds), like the others."""
+        now = time.time()
+        if now < self._buff_diag_at:
+            return
+        self._buff_diag_at = now + 10.0
+        try:
+            from .config import CAPTCHA_ROOT
+            (bx, by, bw, bh), _ = bar
+            vis = frame.copy()
+            cv2.rectangle(vis, (bx, by), (bx + bw, by + bh), (0, 0, 255), 2)
+            cv2.imwrite(str(CAPTCHA_ROOT / "kalib-buff.png"), vis)
+        except Exception:
+            pass
+
     def handle_buffs(self, fighting=False):
         """Cast each buff every `interval` seconds, independent of the attack rotation. When a buff and a
         skill are due at the same moment the buff goes first; several due buffs go one per tick.
@@ -459,7 +642,9 @@ class HuntingBot:
         and Tab afterwards picks the nearest monster, maybe another one -> such buffs wait until it is dead."""
         now = time.time()
         bo = self.cfg.get("buff_options") or {}
-        pre = str(bo.get("pre_key", "F1") or "").strip()
+        pre_key = str(bo.get("pre_key", "F1") or "").strip()
+        pre_delay = float(bo.get("pre_delay", 0.1))
+        check_active = bool(bo.get("check_active", True))
         if fighting:                    # buffs only before a fight / after a kill, never in the middle of one
             if any(now >= t for t in self.buff_ready_at) and not getattr(self, "_buff_wait_logged", False):
                 self._buff_wait_logged = True
@@ -468,20 +653,42 @@ class HuntingBot:
         self._buff_wait_logged = False
         for i, b in enumerate(self.buffs):
             if now >= self.buff_ready_at[i]:
+                first = not self._buff_done[i]      # the first time this buff comes up since Start
+                self._buff_done[i] = True
+                # at the first cast after Start: if the buff's icon is still showing, it is active -> don't recast
+                if first and check_active and b["key"] in self._buff_tpl:
+                    fr = self.grab()
+                    bar = self._buff_bar(fr)
+                    if bar:
+                        self._save_buff_diag(fr, bar)
+                    if self._buff_is_active(fr, self._buff_tpl[b["key"]]):
+                        self.buff_ready_at[i] = now + float(b.get("interval", 300))
+                        log.info("Buff [%s] masih aktif -> tidak dipasang ulang", b["key"])
+                        return True
+                use_pre = bool(pre_key) and b.get("pre", True)   # this buff presses the pre-key (F1) first?
                 self._wait_action_gap()
                 now = time.time()
-                if pre:                 # e.g. F1 = select yourself first, so the buff lands on you
-                    self.press(pre, "Pilih diri sendiri (untuk buff)")
-                    time.sleep(float(bo.get("pre_delay", 0.2)))
+                learn = first and check_active and b["key"] not in self._buff_tpl
+                before = bar_geom = None
+                if learn:
+                    fr = self.grab()
+                    before, bar_geom = self._buff_region(fr)
+                    if bar_geom:
+                        self._save_buff_diag(fr, bar_geom)
+                if use_pre:             # e.g. F1 = select yourself first, so the buff lands on you
+                    self.press(pre_key, "Pilih diri sendiri (untuk buff)")
+                    time.sleep(pre_delay)
                 iv = float(b.get("interval", 300))
-                log.info("Buff [%s]%s (tiap %s)", b["key"], f" setelah [{pre}]" if pre else "",
+                log.info("Buff [%s]%s (tiap %s)", b["key"], f" setelah [{pre_key}]" if use_pre else "",
                          f"{iv / 60:.0f} menit" if iv >= 60 else f"{iv:.0f} dtk")
                 self.press(b["key"], "Buff")
                 self._skill_at = time.time()
                 self.buff_ready_at[i] = now + float(b.get("interval", 300))
                 self.stats["buffs"] += 1
                 self._sleep(float(b.get("cast_time", 1.0)))
-                if pre:                 # the pre key selected the character itself: let go of that (no Tab here:
+                if learn:               # the icon that just appeared in the bar = this buff's icon
+                    self._learn_buff_icon(b["key"], before, bar_geom)
+                if use_pre:             # the pre key selected the character itself: let go of that (no Tab here:
                     self.reset_fight()  # which monster comes next is decided by the hunting rules)
                     if self.has_target(self.grab()):
                         self.press(self.tcfg.get("clear_target_key") or "esc", "Lepas pilihan diri sendiri")
@@ -580,9 +787,11 @@ class HuntingBot:
                     a, b = textread.target_name(frame[max(0, y - top):max(1, y - 1), max(0, x - left):x + w + right])
                     lvs += [a] if a else []
                     names += [b] if len(b) >= 3 else []
-                # the monster-name font reads differently per crop: keep the most frequent (then longest) reading
+                # the monster-name font reads differently per crop: keep the most frequent reading, then the one
+                # that looks most like a proper name (every word capitalised), then the longest
                 lv = max(set(lvs), key=lvs.count) if lvs else ""
-                name = max(set(names), key=lambda n: (names.count(n), n[:1].isupper(), len(n))) if names else ""
+                name = max(names, key=lambda n: (names.count(n), all(w[:1].isupper() for w in n.split()),
+                                                 len(n))) if names else ""
             if not with_map:
                 return lv, name, ""
             anchor = self.coord_anchor or vision.find_coord_anchor(frame)
@@ -614,7 +823,36 @@ class HuntingBot:
         lv, name, _ = self._read_target_text(frame, with_map=False)
         cache.append((g, lv, name))
         del cache[:-40]
+        self._save_name_diag(frame, line, lv, name)
         return lv, name
+
+    def _save_name_diag(self, frame, line, lv, name):
+        """Save the monster name-line picture + what was read (one file per distinct reading, named after it),
+        so misreads can be checked on the real pixels and the OCR tuned. Throttled; only while diagnostics help."""
+        now = time.time()
+        if line is None or now < getattr(self, "_name_diag_at", 0.0):
+            return
+        self._name_diag_at = now + 2.0
+        try:
+            from .config import ROOT
+            seen = self.__dict__.setdefault("_name_diag_seen", set())
+            safe = re.sub(r"[^A-Za-z0-9]+", "_", name or "kosong")[:24] or "kosong"
+            if safe not in seen and len(seen) < 60:
+                seen.add(safe)
+                big = cv2.resize(line, None, fx=3, fy=3, interpolation=cv2.INTER_NEAREST)
+                cv2.imwrite(str(ROOT / ("kalib-nama-%s.png" % safe)), big)
+            # a wider strip around the target bar too (the narrow line may clip the name)
+            reg = self.regions.get("target_bar")
+            if reg and frame is not None:
+                x, y, w, h = reg
+                wide = frame[max(0, y - 30):max(1, y - 1), max(0, x - 40):x + w + 40]
+                if wide.size:
+                    cv2.imwrite(str(ROOT / "kalib-nama-monster.png"),
+                                cv2.resize(wide, None, fx=3, fy=3, interpolation=cv2.INTER_NEAREST))
+            with open(ROOT / "kalib-nama-monster.txt", "a", encoding="utf-8") as f:
+                f.write("%s  Lv %s  '%s'\n" % (time.strftime("%H:%M:%S"), lv, name))
+        except Exception:
+            pass
 
     def _log_kill(self):
         """ "Berhasil membunuh Lv 20 <name>", counted per monster (avoid.yaml). A kill of a monster on the
@@ -680,9 +918,13 @@ class HuntingBot:
             self.press(self.tcfg["target_key"], "Cari monster terdekat")
             time.sleep(0.1)                     # the target bar shows almost at once: look early, once more later
             f = self.grab()
+            if not self.regions.get("target_bar"):  # first target of the session: learn where its HP bar is
+                self._learn_target_bar(f)
             if not self.has_target(f):
                 time.sleep(0.15)
                 f = self.grab()
+                if not self.regions.get("target_bar"):
+                    self._learn_target_bar(f)
             if self.has_target(f):
                 for _ in range(3):                  # the stuck one again? Tab once more for the next monster
                     if not self._is_bad_target(f):
@@ -914,6 +1156,7 @@ class HuntingBot:
     def _resurrected(self, frame, hp, now):
         d, self.death = self.death, None
         self.buff_ready_at = [0.0] * len(self.buffs)           # buffs are gone after dying
+        self._buff_done = [False] * len(self.buffs)            # ... so none counts as "still active" now
         self.pot_check = {"hp": None, "mp": None}
         self.reset_fight()
         if self.dcfg["action"] == "here":
@@ -988,20 +1231,27 @@ class HuntingBot:
         return float(line.mean(axis=1).max()) > 0.7
 
     def _map_marker(self, frame):
-        """Centre of the red arrow (the character) on the open world map, or None."""
+        """Centre of the red arrow (the character) on the open world map, or None. Same robust red-blob find as
+        the map overlay's pin: a morphological close joins the arrow's split parts and the colour band is a little
+        wider, so the arrow is still found over dark/watery maps (where the old stricter test often missed it and
+        the bot then closed the map without clicking)."""
         x0, y0, x1, y1 = self._map_area(frame)
         h, w = frame.shape[:2]
         x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
         if x1 - x0 < 50 or y1 - y0 < 50:
             return None
-        hsv = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
-        m = (((hsv[..., 0] < 8) | (hsv[..., 0] > 170)) & (hsv[..., 1] > 120) & (hsv[..., 2] > 120)).astype(np.uint8)
-        n, _, st, cen = cv2.connectedComponentsWithStats(m)
+        red = self._red_mask(frame[y0:y1, x0:x1])
+        red = cv2.morphologyEx(red, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        n, _, st, _ = cv2.connectedComponentsWithStats(red, 8)
         best = None
         for i in range(1, n):
-            bw, bh, area = st[i][2], st[i][3], st[i][4]
-            if 40 <= area <= 160 and 8 <= bw <= 20 and 8 <= bh <= 20 and (best is None or area > best[0]):
-                best = (area, (x0 + bw / 2 + st[i][0], y0 + bh / 2 + st[i][1]))
+            bx, by, bw, bh, area = st[i]
+            if not (25 <= area <= 260 and 5 <= bw <= 24 and 6 <= bh <= 28 and 0.4 <= bw / bh <= 1.8):
+                continue
+            if area < 0.4 * bw * bh:
+                continue
+            if best is None or area > best[0]:
+                best = (area, (x0 + bx + bw / 2, y0 + by + bh / 2))
         return best[1] if best else None
 
     def _portal_dialog_no(self, frame):
@@ -1527,6 +1777,13 @@ class HuntingBot:
             self.need_focus = True
             time.sleep(0.3)
             return True
+        frame = self.grab()
+        if self.captcha.check(frame):           # "Verify Captcha" window open: answer it FIRST, before the
+            return True                         # chat check -- the captcha input box also grabs the game's
+            #                                     keyboard (typing_active), which must never be taken for the
+            #                                     player chatting (that would park the bot in a 20 s wait and
+            #                                     leave the captcha unanswered). Running it first also keeps
+            #                                     captcha.open fresh for player_chatting() below.
         if self._chat_hold():
             return True
         self._keyboard_guard()
@@ -1536,7 +1793,7 @@ class HuntingBot:
         self.need_focus = False
 
         frame = self.grab()
-        if self.captcha.check(frame):           # "Verify Captcha" window open: answer it first
+        if self.captcha.check(frame):           # look again: the window may have opened during the steps above
             return True
         if self._home_pending and not self.home and not self.death:
             self.mark_home(frame)               # coordinates weren't readable at Start: record the spot now
@@ -1929,6 +2186,451 @@ class HuntingBot:
             self.zero_hp_since = None
         return False
 
+    # ---------- skill bar (hotbar) detection ----------
+    # The two rows of 10 slots at the bottom-centre. Found by its light-blue panel; each row split into 10
+    # cells; a cell counts as "filled" when its icon has enough edges. Bottom row -> attack skills (keys 1..0),
+    # top row -> buffs (keys C+1..C+0). Tuning knobs below are set finer on the live game.
+    HOTBAR_BAND = 0.80        # search the bottom (1 - this) of the picture for the blue panel
+    HOTBAR_CENTER = (0.22, 0.78)   # the bar sits in this horizontal middle; skip chat (left) & bag UI (right)
+    HOTBAR_CLOSE = 61         # px: close horizontal gaps this wide, so a row full of icons still reads as one panel
+    HOTBAR_ARROW = 0.134      # left part of the panel taken by the page-number + up/down arrow box (fraction of panel width)
+    HOTBAR_FILL = 0.20        # a slot with more than this fraction of non-blue pixels holds an icon (else empty)
+    HOTBAR_EDGE = 0.20        # ...or this much edge/texture: catches an icon that is itself mostly blue
+    HOTBAR_BOTTOM = 2         # px: a slot row's bottom sits this far above the detected panel bottom
+    HOTBAR_TWO_ROW = 1.7      # panel taller than this many cells => the buff row is open (two rows shown)
+    _SLOT_KEYS = [str(i) for i in range(1, 10)] + ["0"]
+
+    # ---------- open-zone map overlay (titik awal + radius) ----------
+    # The full-zone map dialog opens from the minimap "W" button and shows three tabs: Peta/Map, Monster & NPC,
+    # Boss. The overlay is drawn ONLY while the Peta/Map tab is the active one; on the other two tabs (or a
+    # closed map) it hides. Detection anchors on the bright "active" Peta/Map tab pill (template map-tab*), at
+    # ~1:1 game scale; the map canvas sits a fixed offset below it. Geometry below was measured on the live game.
+    MAP_TAB_THRESH = 0.75           # template score to call the Peta/Map tab open AND active
+    MAP_TAB_BLUE = 0.5              # ...and the matched pill must be at least this bright-light-blue (anti false-positive)
+    MAP_PIN_THRESH = 0.55           # player-pin (red teardrop) template score inside the canvas
+    MAP_CANVAS_DX = -4              # map-canvas top-left X from the tab template's top-left
+    MAP_CANVAS_DY = 32             # ...and Y
+    MAP_CANVAS_W = 498             # map canvas size (nearly square)
+    MAP_CANVAS_H = 498
+    MAP_TICK = 0.6                  # seconds between map-detection passes while hunting (worker: diagnostics)
+
+    def _map_tpls(self, name, gray=True):
+        """Lazy-load a map template and its language variants (base English + '-id' Indonesian, like the login
+        screens): returns a list of images. Missing files are skipped."""
+        key = (name, gray)
+        cache = self.__dict__.setdefault("_map_tpl", {})
+        if key not in cache:
+            from .config import BUNDLE
+            d = BUNDLE / "lunabot" / "templates"
+            flag = cv2.IMREAD_GRAYSCALE if gray else cv2.IMREAD_COLOR
+            out = []
+            try:
+                names = [name] + sorted(p.stem for p in d.glob(f"{name}-*.png"))
+            except Exception:
+                names = [name]
+            for v in names:
+                im = cv2.imread(str(d / f"{v}.png"), flag)
+                if im is not None:
+                    out.append(im)
+            cache[key] = out
+        return cache[key]
+
+    @staticmethod
+    def _red_mask(bgr):
+        """Binary mask of bright-red pixels (the player pin colour), 0/255."""
+        hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+        H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        return (((H <= 10) | (H >= 160)) & (S >= 110) & (V >= 110)).astype(np.uint8) * 255
+
+    def _find_map_pin(self, frame, canvas):
+        """Player marker (red teardrop) inside the map canvas. Found as the biggest compact bright-red blob:
+        template matching was too brittle (missed the pin on some maps), while other red map things -- place
+        labels like "Nera Castletown", boss icons -- break into small fragments, so the one solid pin-sized blob
+        wins. Returns the pin tip (x, y) in frame pixels (bottom-centre of the blob), or None."""
+        x, y, w, h = canvas
+        sub = frame[y:y + h, x:x + w]
+        if sub.size == 0:
+            return None
+        red = self._red_mask(sub)
+        red = cv2.morphologyEx(red, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        n, _, st, _ = cv2.connectedComponentsWithStats(red, 8)
+        best = None
+        for i in range(1, n):
+            bx, by, bw, bh, a = st[i]
+            if not (25 <= a <= 260 and 5 <= bw <= 24 and 6 <= bh <= 28 and 0.4 <= bw / bh <= 1.8):
+                continue
+            if a < 0.4 * bw * bh:
+                continue
+            if best is None or a > best[0]:
+                best = (a, int(bx), int(by), int(bw), int(bh))
+        if best is None:
+            return None
+        _, bx, by, bw, bh = best
+        return (int(x + bx + bw // 2), int(y + by + bh - 1))     # tip = bottom-centre of the blob
+
+    def detect_map(self, frame):
+        """When the full-zone map dialog is open AND its Peta/Map tab is the active one, return its geometry
+        {canvas, pin, tab, score}; otherwise None (so the overlay hides on the other tabs or a closed map)."""
+        if frame is None:
+            return None
+        tpls = self._map_tpls("map-tab", gray=True)
+        if not tpls:
+            return None
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        # coarse pass at half resolution (template match is the costly part; the overlay loop runs often, so detect
+        # must be cheap), then refine at full resolution in a small window around the best coarse hit.
+        S = 0.5
+        small = cv2.resize(gray, None, fx=S, fy=S, interpolation=cv2.INTER_AREA)
+        coarse = None
+        for t in tpls:
+            ts = cv2.resize(t, None, fx=S, fy=S, interpolation=cv2.INTER_AREA)
+            if small.shape[0] < ts.shape[0] or small.shape[1] < ts.shape[1]:
+                continue
+            _, sc, _, loc = cv2.minMaxLoc(cv2.matchTemplate(small, ts, cv2.TM_CCOEFF_NORMED))
+            if coarse is None or sc > coarse[0]:
+                coarse = (sc, loc, t)
+        if coarse is None or coarse[0] < self.MAP_TAB_THRESH - 0.08:   # looser here: downscaling lowers the score
+            return None
+        _, loc, t = coarse
+        tw, th = t.shape[1], t.shape[0]
+        ax, ay = int(loc[0] / S), int(loc[1] / S)                      # back to full-res (approximate)
+        x0, y0 = max(0, ax - 6), max(0, ay - 6)
+        win = gray[y0:min(gray.shape[0], ay + th + 6), x0:min(gray.shape[1], ax + tw + 6)]
+        if win.shape[0] < th or win.shape[1] < tw:
+            return None
+        _, score, _, rloc = cv2.minMaxLoc(cv2.matchTemplate(win, t, cv2.TM_CCOEFF_NORMED))
+        if score < self.MAP_TAB_THRESH:
+            return None
+        tx, ty = x0 + rloc[0], y0 + rloc[1]
+        # colour gate: the active Peta/Map tab pill is bright light-blue. A grey template can still score high on
+        # a dark game texture (false positive over the world), so require the matched region to really be that
+        # blue. This is also language-free -- the English "Map" pill is the same blue -- and is what stops the
+        # overlay drawing itself onto the open world when no map is up.
+        reg = frame[ty:ty + th, tx:tx + tw]
+        if reg.size:
+            rh = cv2.cvtColor(reg, cv2.COLOR_BGR2HSV)
+            blue = (rh[:, :, 0] > 95) & (rh[:, :, 0] < 120) & (rh[:, :, 1] > 60) & (rh[:, :, 2] > 150)
+            if float(blue.mean()) < self.MAP_TAB_BLUE:
+                return None
+        h, w = frame.shape[:2]
+        cx = max(0, int(tx + self.MAP_CANVAS_DX))
+        cy = max(0, int(ty + self.MAP_CANVAS_DY))
+        cw = min(self.MAP_CANVAS_W, w - cx)
+        ch = min(self.MAP_CANVAS_H, h - cy)
+        if cw < 50 or ch < 50:
+            return None
+        canvas = (cx, cy, cw, ch)
+        return {"canvas": canvas, "pin": self._find_map_pin(frame, canvas),
+                "tab": (int(tx), int(ty), int(tw), int(th)), "score": float(score)}
+
+    def map_overlay_tick(self, frame):
+        """Called while hunting: refresh self.map_view (open-map geometry for the overlay) at most every
+        MAP_TICK; the first time a map is seen, save a diagnostic picture so detection can be tuned. Never raises."""
+        now = time.time()
+        if now < getattr(self, "_map_tick_at", 0.0):
+            return
+        self._map_tick_at = now + self.MAP_TICK
+        try:
+            info = self.detect_map(frame)
+        except Exception as e:
+            if not getattr(self, "_map_err", False):
+                self._map_err = True
+                log.warning("Deteksi peta error: %s", e)
+            info = None
+        if info:
+            self._add_overlay_geometry(frame, info)
+        self.map_view = info
+        if info:
+            self._record_map_sample(frame, info)
+            if now >= getattr(self, "_map_diag_at", 0.0):
+                self._map_diag_at = now + 8.0
+                self._save_map_diag(frame, info)
+
+    def _add_overlay_geometry(self, frame, info):
+        """Work out where the hunting home point sits on the open map, and the radius in map pixels, so the UI can
+        draw the "titik awal + radius" circle. The player pin is the reference for the current position; map_k is
+        pixels per map unit (learned while the bot walks with the world map; ~1 before it has learned). Map y
+        grows upward, so it is subtracted. Stored in frame pixels; the UI scales to the screen."""
+        info["home_px"] = None
+        info["radius_px"] = None
+        pin = info.get("pin")
+        if not pin or not self.home:
+            return
+        cur = None
+        try:
+            cur = self.coords(frame)
+        except Exception:
+            cur = None
+        if not cur:
+            return
+        k = float(getattr(self, "map_k", 1.0) or 1.0)
+        hx, hy = self.home["pos"]
+        info["home_px"] = (pin[0] + (hx - cur[0]) * k, pin[1] - (hy - cur[1]) * k)
+        info["radius_px"] = max(4.0, self.acfg["radius"] * k)
+
+    def _record_map_sample(self, frame, info):
+        """Collect (world coordinate, player-pin pixel) pairs while the map is open -> fits the world->pixel
+        scale later (per zone) for drawing the home point + radius. Saved to kalib-map-samples.txt for tuning."""
+        pin = info.get("pin")
+        if not pin:
+            return
+        try:
+            world = self.coords(frame)
+        except Exception:
+            world = None
+        if not world:
+            return
+        samples = self.__dict__.setdefault("_map_samples", [])
+        if any(abs(w[0] - world[0]) + abs(w[1] - world[1]) < 3 for w, _ in samples):
+            return                                  # too close to one we already have: no new information
+        samples.append((tuple(world), tuple(pin)))
+        del samples[:-300]
+        try:
+            from .config import ROOT
+            name = ""
+            try:
+                name = textread.map_name(frame, self.coord_anchor) or ""
+            except Exception:
+                pass
+            with open(ROOT / "kalib-map-samples.txt", "w", encoding="utf-8") as f:
+                f.write("# zona=%s kanvas=%s (koordinat_dunia -> pixel_pin)\n" % (name, info["canvas"]))
+                for w, p in samples:
+                    f.write("%d,%d -> %d,%d\n" % (w[0], w[1], p[0], p[1]))
+        except Exception:
+            pass
+
+    def _save_map_diag(self, frame, info):
+        """Annotated picture of the open map (canvas box, tab box, player pin, read position) to the project
+        root, so the geometry/marker detection can be checked and tuned from a real frame."""
+        try:
+            from .config import ROOT
+            img = frame.copy()
+            x, y, w, h = info["canvas"]
+            cv2.rectangle(img, (x, y), (x + w, y + h), (0, 255, 0), 2)
+            tx, ty, tw, th = info["tab"]
+            cv2.rectangle(img, (tx, ty), (tx + tw, ty + th), (0, 200, 255), 2)
+            world = None
+            try:
+                world = self.coords(frame)
+            except Exception:
+                pass
+            if info.get("pin"):
+                px, py = info["pin"]
+                cv2.circle(img, (px, py), 6, (255, 0, 255), 2)
+                cv2.line(img, (px, py - 16), (px, py), (255, 0, 255), 1)
+            label = "skor %.2f  pin %s  posisi %s" % (info["score"], info.get("pin"), world)
+            org = (x, max(16, y - 8))
+            cv2.putText(img, label, org, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3)
+            cv2.putText(img, label, org, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+            cv2.imwrite(str(ROOT / "kalib-map.png"), img)
+            cv2.imwrite(str(ROOT / "kalib-map-kanvas.png"), frame[y:y + h, x:x + w])
+            log.info("Peta terbuka terdeteksi (skor %.2f) -> diagnostik: kalib-map.png (pin %s, posisi %s)",
+                     info["score"], info.get("pin"), world)
+        except Exception as e:
+            log.warning("Simpan diagnostik peta gagal: %s", e)
+
+    def _hotbar_panel(self, frame):
+        """Locate the light-blue skill-bar panel. Returns (xl, xr, top, bot) in game pixels, or None. Works for a
+        full row too: the blue shows only between/around the icons, so the mask is closed over icon-wide gaps and
+        the largest blob in the bottom-centre is taken (a contiguous-run search broke on every filled slot)."""
+        import numpy as np
+        h, w = frame.shape[:2]
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        H, S, V = (hsv[:, :, i].astype(int) for i in range(3))
+        blue = ((H > 95) & (H < 125) & (S > 50) & (V > 70)).astype(np.uint8)
+        blue[:int(h * self.HOTBAR_BAND)] = 0
+        blue[:, :int(w * self.HOTBAR_CENTER[0])] = 0
+        blue[:, int(w * self.HOTBAR_CENTER[1]):] = 0
+        closed = cv2.morphologyEx(blue, cv2.MORPH_CLOSE,
+                                  cv2.getStructuringElement(cv2.MORPH_RECT, (self.HOTBAR_CLOSE, 5)))
+        n, _, stats, _ = cv2.connectedComponentsWithStats(closed, 8)
+        if n <= 1:
+            log.info("Skill bar: tak ada area biru di tengah-bawah layar (tinggi %d).", h)
+            return None
+        idx = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        x, y, ww, hh = (int(v) for v in stats[idx, :4])
+        if ww < w * 0.2:
+            log.info("Skill bar: panel biru terlebar cuma %d px (perlu >%d); y %d..%d.",
+                     ww, int(w * 0.2), y, y + hh)
+            return None
+        return x, x + ww, y, y + hh
+
+    def _hotbar_geom(self, frame, xl, xr, top, bot):
+        """Slot grid from the panel box and frame. Returns (sx, cell, nrows, rows): sx/cell = the first slot's
+        left edge and the square slot width; nrows = 1 (buffs hidden) or 2 (buff row open); rows = a list of
+        (y0, y1) row bands, top to bottom. The detected 'top' can sit above the slots -- the '+' nub inflates it
+        for a single row -- so the real top of the slots is re-measured from the blue in the slot columns, within
+        the panel the detector already isolated (so grass above it is not picked up). The buff and skill rows are
+        two separate panels with a small gap between them, so the rows evenly split the span (top..rb) instead of
+        being exactly one cell apart (the slot box is a bit taller than the cell is wide)."""
+        import numpy as np
+        sx = xl + int((xr - xl) * self.HOTBAR_ARROW)
+        cell = (xr - sx) / 10.0
+        rb = bot - self.HOTBAR_BOTTOM
+        if cell <= 0:
+            return sx, cell, 1, [(int(rb - 1), int(rb))]
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        H, S, V = (hsv[:, :, i].astype(int) for i in range(3))
+        blue = (H > 95) & (H < 125) & (S > 50) & (V > 70)
+        col = blue[:, int(sx):int(sx + 10 * cell)].mean(axis=1)
+        lo = max(0, int(top))
+        ys = np.where(col[lo:int(rb)] > 0.4)[0]           # topmost blue row across the slot columns = real top
+        true_top = (lo + int(ys[0])) if len(ys) else int(top)
+        span = rb - true_top
+        nrows = 2 if span >= self.HOTBAR_TWO_ROW * cell else 1
+        pitch = span / float(nrows)
+        rows = [(int(true_top + i * pitch), int(true_top + (i + 1) * pitch)) for i in range(nrows)]
+        return sx, cell, nrows, rows
+
+    def expand_buff_row(self):
+        """The buff row (top, keys C+1..C+0) is hidden by default; a small "+" above the bar's top-left opens it.
+        Click it only when just one row is visible, so a second calibration does not toggle it shut again."""
+        frame = self.grab()
+        p = self._hotbar_panel(frame)
+        if not p:
+            return False
+        xl, xr, top, bot = p
+        sx, cell, nrows, rows = self._hotbar_geom(frame, xl, xr, top, bot)
+        if nrows >= 2:
+            log.info("Baris buff sudah terbuka (panel tinggi %d, sel %.0f); '+' tidak ditekan.", bot - top, cell)
+            return False                       # buff row already open -- do not toggle it shut
+        px = xl + int(cell * 0.3)              # the "+" circle sits just inside the top-left corner, above row 1
+        py = top + int(cell * 0.25)
+        log.info("Buka baris buff: klik '+' di (%d, %d) [panel x %d..%d y %d..%d, sel %.0f].",
+                 px, py, xl, xr, top, bot, cell)
+        self.io.click(px, py)
+        time.sleep(0.5)
+        q = self._hotbar_panel(self.grab())    # confirm the panel actually grew taller (the row opened)
+        if q and (q[3] - q[2]) - (bot - top) >= cell * 0.6:
+            log.info("Baris buff terbuka: tinggi panel %d -> %d.", bot - top, q[3] - q[2])
+            return True
+        log.info("Baris buff belum terbuka setelah klik '+': tinggi panel %d -> %s.",
+                 bot - top, (q[3] - q[2]) if q else "tak terdeteksi")
+        return False
+
+    def detect_hotbar(self, frame):
+        """Find the skill bar and which slots hold something. Returns
+        {"box":[x,y,w,h], "skills":[{key,icon,...}], "buffs":[{key,icon,...}]} or None. Icons are saved as
+        PNG next to the exe (ikon/) and their paths put in each entry, for the settings window to show.
+        One visible row = attack skills only (keys 1..0); two rows = buffs on top (C+1..C+0), skills below."""
+        from .config import ROOT
+        h, w = frame.shape[:2]
+        p = self._hotbar_panel(frame)
+        if not p:
+            return None
+        xl, xr, top, bot = p
+        sx, cell, nrows, rows = self._hotbar_geom(frame, xl, xr, top, bot)
+        icon_dir = ROOT / "ikon"
+        try:
+            if icon_dir.exists():
+                for f in icon_dir.glob("*.png"):
+                    f.unlink()
+            icon_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        skills, buffs = [], []
+        for ri, (ry0, ry1) in enumerate(rows):
+            is_buff = (nrows == 2 and ri == 0)        # top row of two = buffs; a lone row = skills
+            for i in range(10):
+                cx0, cx1 = int(sx + i * cell), int(sx + (i + 1) * cell)
+                pad = max(4, int(cell * 0.18))   # trim the blue frame and the slot's corner number -> tidy icon
+                inner = frame[ry0 + pad:ry1 - pad, cx0 + pad:cx1 - pad]
+                if inner.size == 0:
+                    continue
+                ihsv = cv2.cvtColor(inner, cv2.COLOR_BGR2HSV)
+                ih, isa, iv = (ihsv[:, :, k].astype(int) for k in range(3))
+                is_blue = (ih > 95) & (ih < 125) & (isa > 50) & (iv > 70)
+                dens = float((~is_blue).mean())        # icon pixels are not the panel blue; empty slot ~ all blue
+                edge = float((cv2.Canny(cv2.cvtColor(inner, cv2.COLOR_BGR2GRAY), 60, 160) > 0).mean())
+                key = ("C+" + self._SLOT_KEYS[i]) if is_buff else self._SLOT_KEYS[i]
+                filled = dens > self.HOTBAR_FILL or edge > self.HOTBAR_EDGE   # blue-but-textured icon still counts
+                log.info("Hotbar baris %d slot %s: non-biru %.3f tepi %.3f%s", ri, key, dens, edge,
+                         " (terisi)" if filled else " (kosong)")
+                icon_path = ""
+                if filled:                             # empty (blue) slots are still listed, just disabled
+                    try:
+                        ip = icon_dir / (("buff-" if is_buff else "skill-") + key.replace("+", "") + ".png")
+                        cv2.imwrite(str(ip), cv2.resize(inner, (40, 40), interpolation=cv2.INTER_AREA))
+                        icon_path = str(ip)
+                    except Exception:
+                        pass
+                slot = [cx0, ry0, int(cell), int(ry1 - ry0)]
+                if is_buff:
+                    buffs.append({"enabled": filled, "key": key, "interval": 600, "cast_time": 1.5,
+                                  "icon": icon_path, "slot": slot})
+                else:
+                    skills.append({"enabled": filled, "key": key, "cooldown": 1.0, "cast_time": 1.0,
+                                   "icon": icon_path, "slot": slot})
+        nsk = sum(1 for s in skills if s["enabled"])
+        nbf = sum(1 for b in buffs if b["enabled"])
+        box_top, box_bot = rows[0][0], rows[-1][1]
+        log.info("Hotbar terdeteksi: %d baris, skill %d/%d aktif, buff %d/%d aktif, slot x %d..%d y %d..%d, sel %.0f",
+                 nrows, nsk, len(skills), nbf, len(buffs), sx, int(sx + 10 * cell), box_top, box_bot, cell)
+        return {"box": [sx, box_top, int(10 * cell), box_bot - box_top], "skills": skills, "buffs": buffs}
+
+    MEASURE_GAP = 0.35        # s between the test presses while measuring
+    MEASURE_MAXWAIT = 20.0    # s to wait for the longest cooldown to finish
+    MEASURE_CHANGE = 0.14     # icon brightness must change by at least this fraction to count as "on cooldown"
+
+    @staticmethod
+    def _slot_bright(frame, slot):
+        x, y, w, h = slot
+        pad = max(3, int(min(w, h) * 0.12))
+        c = frame[y + pad:y + h - pad, x + pad:x + w - pad]
+        return None if c.size == 0 else float(cv2.cvtColor(c, cv2.COLOR_BGR2GRAY).mean())
+
+    def measure_hotbar(self, hotbar):
+        """Press each detected skill/buff once and watch its icon to read the REAL cooldown: the game's
+        effective cooldown is often shorter than the skill's nominal one, so it is measured, not assumed. The
+        cooldown written is the time from the press until the icon is ready again (what the bot must wait before
+        pressing it again). Needs a target selected for attack skills; run right after calibration finds one."""
+        entries = [("skill", e) for e in hotbar.get("skills") or []] + \
+                  [("buff", e) for e in hotbar.get("buffs") or []]
+        entries = [(k, e) for k, e in entries if e.get("slot") and e.get("enabled")]
+        if not entries:
+            return
+        base = {}
+        frame = self.grab()
+        for _, e in entries:
+            base[id(e)] = self._slot_bright(frame, e["slot"])
+        press_t = {}
+        for _, e in entries:               # fire each once (small gap so the game does not drop keys)
+            self.io.press(e["key"])
+            press_t[id(e)] = time.time()
+            time.sleep(self.MEASURE_GAP)
+        changed, ready = {}, {}
+        t0 = time.time()
+        while time.time() - t0 < self.MEASURE_MAXWAIT and len(ready) < len(entries):
+            frame = self.grab()
+            now = time.time()
+            for _, e in entries:
+                k = id(e)
+                if k in ready:
+                    continue
+                b0, cur = base[k], self._slot_bright(frame, e["slot"])
+                if b0 is None or cur is None:
+                    continue
+                diff = abs(cur - b0) > max(8.0, self.MEASURE_CHANGE * b0)
+                if k not in changed:
+                    if diff:
+                        changed[k] = now
+                elif not diff:
+                    ready[k] = now
+            time.sleep(0.04)
+        for kind, e in entries:
+            k = id(e)
+            if k not in changed:
+                log.info("Ukur %s %s: ikon tak berubah (skill tak tertembak?) -> pakai default", kind, e["key"])
+                continue
+            if k in ready:
+                cd = round(max(0.2, ready[k] - press_t[k]), 2)
+                if kind == "skill":
+                    e["cooldown"] = cd
+                log.info("Ukur %s %s: cooldown nyata = %.2fs", kind, e["key"], cd)
+            else:
+                log.info("Ukur %s %s: belum siap setelah %.0fs -> pakai default", kind, e["key"],
+                         self.MEASURE_MAXWAIT)
+
     # ---------- auto calibration ----------
     def auto_calibrate(self) -> dict:
         """Find HP/MP bars (top-left) and the target HP bar (press Tab, look top-center)."""
@@ -1937,10 +2639,16 @@ class HuntingBot:
         red = [[[0, 120, 100], [10, 255, 255]], [[170, 120, 100], [180, 255, 255]]]
         blue = [[[95, 120, 100], [130, 255, 255]]]
 
-        hp = vision.find_bars(frame, red, (0, 0, min(500, w), min(300, h)))
+        # HP bar: the red fill, in the very top-left. The height is kept short so party-member bars lower down
+        # are not taken for it. A low/short HP bar (e.g. 34%) used to be missed (default min_w=100) and aborted
+        # calibration, so look down to a short stub like the MP bar below; the true full length is recovered
+        # further down from the MP bar or the previous calibration (a half-full bar's red part is not the
+        # whole length).
+        hp = vision.find_bars(frame, red, (0, 0, min(500, w), min(60, h)), min_w=10, min_aspect=2.5)
         if not hp:
             raise RuntimeError("Bar HP tidak ketemu. Pastikan sudah masuk game & karakter terlihat.")
         hp = list(hp[0])
+        hp_fill_w = hp[2]        # red (filled) width; the full bar length is worked out below
         # MP bar: same start and length as the HP bar, just under it. Looked for down to a short stub, because
         # a half-empty MP bar is short (it used to be missed below ~60% -> MP None) and its filled part
         # alone must not become the full length (a 50% bar would then read 100%).
@@ -1954,10 +2662,15 @@ class HuntingBot:
             return r and abs(r[0] - (b[0] + 1)) <= 3 and abs(r[1] - (b[1] + 1)) <= 3
 
         # bar length: the longest of HP / MP / the previous calibration at the same place (HP not full)
+        anchored = same_place(old_reg.get("hp_bar"), hp)
         length = max(hp[2], mp[2] if mp else 0)
-        if same_place(old_reg.get("hp_bar"), hp):
+        if anchored:
             length = max(length, old_reg["hp_bar"][2] + 2)
         hp[2] = length
+        if not anchored and length <= hp_fill_w + 2:
+            log.warning("Bar HP terisi sebagian saat kalibrasi & tak ada kalibrasi lama sebagai acuan panjang "
+                        "penuh -> persen HP bisa terbaca lebih tinggi dari sebenarnya. Kalibrasi ulang saat "
+                        "HP penuh untuk hasil akurat.")
         cal = {"regions": {"hp_bar": inset(hp), "mp_bar": None, "target_bar": None},
                "colors": {}, "character_pos": [w // 2, int(h * 0.55)],
                "focus_click": [hp[0] + hp[2] // 2, max(2, hp[1] - 12)], "viewport": [w, h],
@@ -1978,20 +2691,66 @@ class HuntingBot:
             log.warning("Bar MP tidak terlihat (MP habis?) -> posisi ditebak di bawah HP. "
                         "Kalibrasi ulang saat MP penuh supaya pas.")
 
-        # target bar: select a monster and look for a new red bar in the top-center area
-        self.io.click(*cal["focus_click"])
-        time.sleep(0.2)
-        area = (w // 3, 0, w // 3, min(220, h))
-        for _ in range(4):
+        # EXP bar: the orange band just below MP, same x/width as HP. Done here (no monster needed) so the
+        # progress + "time to level" work from the start. If EXP is ~0% there is nothing orange to find; it is
+        # then found later, on the fly, from the HP/MP positions.
+        try:
+            exp = vision.find_exp_bar(frame, cal["regions"]["hp_bar"], cal["regions"]["mp_bar"])
+            if exp:
+                cal["regions"]["exp_bar"] = exp
+                try:
+                    cal["colors"]["exp_bar"] = vision.derive_hsv_ranges(frame, exp)
+                except ValueError:
+                    cal["colors"]["exp_bar"] = vision.EXP_COLORS
+                log.info("Bar EXP terkalibrasi di %s", exp)
+            else:
+                log.info("Bar EXP tak terlihat sekarang (EXP ~0%%?) -> dicari otomatis nanti dari posisi HP/MP.")
+        except Exception as e:
+            log.debug("Kalibrasi EXP dilewati: %s", e)
+
+        # skill bar: reading the icons does NOT need a monster, so do it before the target step (which may fail
+        # when none is near). Open the hidden buff row first, then detect both rows and save their icons.
+        hb = None
+        try:
+            try:                               # save what the bot sees, to tune skill-bar detection by eye
+                from .config import ROOT
+                diag = self.grab()
+                cv2.imwrite(str(ROOT / "kalib-hotbar.png"), diag)
+                log.info("Frame kalibrasi skill bar disimpan di %s (ukuran %dx%d).",
+                         ROOT / "kalib-hotbar.png", diag.shape[1], diag.shape[0])
+            except Exception as e:
+                log.debug("Simpan frame skill bar gagal: %s", e)
+            try:
+                if self.expand_buff_row():     # buff row is hidden by default; open it so both rows are read
+                    log.info("Baris buff dibuka sebelum deteksi skill bar.")
+            except Exception as e:
+                log.warning("Buka baris buff gagal: %s", e)
+            hb = self.detect_hotbar(self.grab())
+            if hb:
+                cal["hotbar"] = hb
+        except Exception as e:
+            log.warning("Deteksi skill bar gagal: %s", e)
+
+        # target bar: try once (no waiting) in case a monster is already selected/near, but it is NOT required
+        # here -- the monster HP bar is learned automatically from the first target while hunting, and the real
+        # cooldowns/cast are measured then too (needs skills actually firing at a monster). So calibration right
+        # on entering the map, with no monster around, is enough for HP/MP/EXP + the skill & buff list.
+        found = self._scan_target_bar(self.grab())
+        if not found:                             # nudge: select the nearest, then look once more
             self.press(self.tcfg.get("target_key") or "tab")
-            time.sleep(0.8)
-            bars = vision.find_bars(self.grab(), red, area)
-            if bars:
-                cal["regions"]["target_bar"] = inset(bars[0])
-                cal["colors"]["target_bar"] = vision.derive_hsv_ranges(self.last_frame, cal["regions"]["target_bar"])
-                break
-        if not cal["regions"]["target_bar"]:
-            raise RuntimeError("Bar HP monster tidak ketemu. Pastikan ada monster di dekat karakter.")
+            time.sleep(0.4)
+            found = self._scan_target_bar(self.grab())
+        if found:
+            cal["regions"]["target_bar"], cal["colors"]["target_bar"] = found
+        elif old_reg.get("target_bar") and old_col.get("target_bar"):
+            cal["regions"]["target_bar"], cal["colors"]["target_bar"] = old_reg["target_bar"], old_col["target_bar"]
+            cal["target_missing"] = True
+            log.info("Bar HP monster tak terlihat sekarang -> pakai posisi dari kalibrasi sebelumnya "
+                     "(atau akan dipelajari otomatis saat ketemu monster pertama).")
+        else:
+            cal["target_missing"] = True
+            log.info("Bar HP monster belum terkalibrasi (tak ada monster di dekat) -> akan dipelajari otomatis "
+                     "saat ketemu monster pertama. Cooldown & cast skill/buff juga diukur saat itu.")
         return cal
 
 

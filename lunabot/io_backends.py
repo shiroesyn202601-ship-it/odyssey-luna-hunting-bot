@@ -50,6 +50,7 @@ class BrowserIO:
         self.insets = (0, 0)        # Chrome's own frame (side, top), pushed outside the host
         self.box = None             # (left, top, w, h, game_w, game_h): game picture scaled inside the page
         self.crashed = False        # Chrome showed "Aw, Snap!" (usually out of memory)
+        self.closed_why = ""        # what closed the game: the Chrome window or only the game tab
 
     # ----- lifecycle -----
     def open(self):
@@ -76,7 +77,8 @@ class BrowserIO:
                 profile,
                 args=BROWSER_FLAGS + [f"--window-size={w + 20},{h + 140}"],
                 viewport={"width": w, "height": h}, **common)
-        self.ctx.on("close", lambda *_: (log.warning("Browser bot ditutup."), setattr(self, "page", None)))
+        self.ctx.on("close", lambda *_: (log.warning("Browser bot ditutup."), setattr(self, "page", None),
+                                         setattr(self, "closed_why", self.closed_why or "Chrome game ditutup")))
         for _ in range(50):                     # the app window's page may appear a moment later
             if any("odysseyluna" in p.url for p in self.ctx.pages) or not self.embed:
                 break
@@ -85,7 +87,8 @@ class BrowserIO:
         self.page = pages[0] if pages else (self.ctx.pages[0] if self.ctx.pages else self.ctx.new_page())
         if "odysseyluna" not in self.page.url:
             self.page.goto(self.bcfg["url"])
-        self.page.on("close", lambda *_: log.warning("Tab game tertutup."))
+        self.page.on("close", lambda *_: (log.warning("Tab game tertutup."),
+                                          setattr(self, "closed_why", self.closed_why or "Tab game ditutup")))
         self.page.on("crash", lambda *_: self._on_crash())
         self.cdp = self.ctx.new_cdp_session(self.page)
         self.window_id = self.cdp.send("Browser.getWindowForTarget")["windowId"]

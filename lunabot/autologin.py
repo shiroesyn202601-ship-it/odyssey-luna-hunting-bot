@@ -32,6 +32,8 @@ GIVE_UP_AFTER = 180.0              # nothing reached the map in this time -> sto
 
 
 _tpls = {}
+_variants = {}
+_matched = {}          # logical name -> (w, h) of the language variant that last matched (for center())
 
 
 def _tpl(name):
@@ -43,24 +45,47 @@ def _tpl(name):
     return _tpls[name]
 
 
+def _tpl_opt(name):
+    """Load a template, or None when the file is missing (used for optional language variants)."""
+    if name not in _tpls:
+        _tpls[name] = cv2.imread(str(TPL_DIR / f"{name}.png"), cv2.IMREAD_GRAYSCALE)
+    return _tpls[name]
+
+
+def _variant_names(name):
+    """A screen's base template plus any language variants beside it: 'server' -> ['server', 'server-id', ...]
+    (English stays the default; add Indonesian as server-id.png, login-id.png, ...)."""
+    if name not in _variants:
+        _variants[name] = [name] + sorted(p.stem for p in TPL_DIR.glob(f"{name}-*.png"))
+    return _variants[name]
+
+
 def find(gray, name, area=None):
-    """Top-left (x, y) of the picture `name` in the frame (inside area=(x0, y0, x1, y1)), or None."""
-    t = _tpl(name)
+    """Top-left (x, y) of the picture `name` in the frame (inside area=(x0, y0, x1, y1)), or None. Tries every
+    language variant of the template (English + Indonesian) and keeps the best match."""
     x0, y0 = 0, 0
     if area:
         h, w = gray.shape[:2]
         x0, y0 = max(0, area[0]), max(0, area[1])
         x1, y1 = min(w, area[2]), min(h, area[3])
         gray = gray[y0:y1, x0:x1]
-    if gray.shape[0] < t.shape[0] or gray.shape[1] < t.shape[1]:
-        return None
-    _, score, _, loc = cv2.minMaxLoc(cv2.matchTemplate(gray, t, cv2.TM_CCOEFF_NORMED))
-    return (loc[0] + x0, loc[1] + y0) if score >= MATCH else None
+    best = None
+    for vname in _variant_names(name):
+        t = _tpl_opt(vname)
+        if t is None or gray.shape[0] < t.shape[0] or gray.shape[1] < t.shape[1]:
+            continue
+        _, score, _, loc = cv2.minMaxLoc(cv2.matchTemplate(gray, t, cv2.TM_CCOEFF_NORMED))
+        if score >= MATCH and (best is None or score > best[0]):
+            best = (score, loc[0] + x0, loc[1] + y0, (t.shape[1], t.shape[0]))
+    if best:
+        _matched[name] = best[3]
+        return best[1], best[2]
+    return None
 
 
 def center(name, loc):
-    t = _tpl(name)
-    return loc[0] + t.shape[1] // 2, loc[1] + t.shape[0] // 2
+    w, h = _matched.get(name) or (lambda t: (t.shape[1], t.shape[0]))(_tpl(name))
+    return loc[0] + w // 2, loc[1] + h // 2
 
 
 class AutoLogin:
@@ -76,6 +101,8 @@ class AutoLogin:
         self.last_screen = None
         self.channel_at = None         # when the channel was picked (the last step)
         self.clear_since = None        # no login window seen since
+        self._dump_at = 0.0            # throttle for saving unrecognised login screens
+        self._dumps = 0
         log.info("Login otomatis (jendela #%d): akun %s, server %d, karakter %d, channel %d.", slot,
                  account["username"], account["server"], account["character"], account["channel"])
 
@@ -204,7 +231,27 @@ class AutoLogin:
             log.info("Pilih server %d.", acc["server"])
             self.next_at = now + 3.0
             return None
+        self._debug_dump(frame, now)              # unrecognised screen: save it so new templates can be cut
         return None                               # loading / something else: wait
+
+    def _debug_dump(self, frame, now):
+        """Save the raw game picture when no login screen was recognised, so templates (e.g. a new language)
+        can be cut from exactly what the bot sees. Throttled and capped; folder: <ROOT>/calib-login/."""
+        if self._dumps >= 60 or now < self._dump_at:
+            return
+        self._dump_at = now + 2.5
+        try:
+            from .config import ROOT
+            d = ROOT / "calib-login"
+            d.mkdir(parents=True, exist_ok=True)
+            p = d / ("stuck-%s-%02d.png" % (time.strftime("%H%M%S"), self._dumps))
+            cv2.imwrite(str(p), frame)
+            self._dumps += 1
+            if self._dumps == 1:
+                log.info("Layar login tak dikenali -> gambar mentah disimpan di %s (kirim ke pembuat bot "
+                         "untuk membuat template bahasa baru).", d)
+        except Exception as e:
+            log.debug("Simpan frame login gagal: %s", e)
 
 
 class _Fail(Exception):

@@ -24,3 +24,7 @@ backup-build-*/
 karakter/
 .last_backup
 nama-karakter-terbaca.png
+captcha-log/
+buff-icons/
+kalib-*.png
+loc.png

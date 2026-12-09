@@ -27,9 +27,37 @@ Update: download installer versi terbaru lalu jalankan lagi. Pengaturan & akun t
   - **Safe zone** (bawaan): klik Safe zone lalu Yes di dialog konfirmasi, tunggu sampai HP & MP penuh, pasang
     semua buff, lalu jalan balik ke titik awal berburu (lewat world map) dan lanjut berburu.
   - **Berhenti**: bot berhenti.
+- **Notifikasi game tertutup** (selalu aktif, menyebut jendela/akun/karakter dan alasannya):
+  - **⛔ Game tertutup**: Chrome atau tab game tertutup bukan lewat aplikasi (tombol X Chrome, Task Manager, Chrome
+    berhenti sendiri). Kalau memori Windows hampir penuh, notifikasi menyebut itu sebagai kemungkinan penyebab.
+  - **⚠ Game crash — dimuat ulang**: Chrome menampilkan "Aw, Snap!"; bot memuat ulang & login lagi (maks. 3x).
+    **⛔ Game crash — berhenti**: sudah 3x crash, bot tidak memuat ulang lagi.
+  - **⛔ Bot berhenti**: bot berhenti sendiri (bukan di-pause), dengan alasannya.
+  - **⏻ Aplikasi tutup 1 menit lagi** lalu **⛔ Game & aplikasi ditutup**: tutup otomatis karena lama tanpa kill.
+    Alasan yang disebut (dicek berurutan):
+    | Alasan di notifikasi | Artinya |
+    |---|---|
+    | tidak bisa mengisi captcha (gagal dijawab 3x, tidak diisi manual) | percobaan habis dan captcha tidak diisi |
+    | captcha belum terjawab | jendela captcha masih terbuka |
+    | login otomatis tidak selesai | login ulang macet (lihat tab Log) |
+    | koneksi terputus — karakter keluar dari map N menit lalu | > 1 menit tidak di map: layar login / pilih karakter |
+    | karakter mati dan tidak bangun lagi (…) | dialog bangkit tidak ketemu / Yes tidak muncul / gagal 3x klik |
+    | karakter mati (pengaturan: bot berhenti saat mati) | pilihan saat mati = berhenti |
+    | karakter mati, bangkit di Safe zone yang ada di map lain | tidak bisa jalan balik ke titik berburu |
+    | karakter idle ketika bot aktif — tidak menemukan monster N menit | salah tempat, semua monster dihindari, nyangkut |
+    | karakter idle ketika bot aktif — menyerang tapi tidak ada monster yang mati | skill tidak kena (cek baris skill) |
+    | bot di-pause (dihentikan manual) / game tidak terbuka | — |
+
+    Kalau jendela itu login di **channel 3 (War Zone)** dan karakternya mati, alasannya diawali
+    **"mati di zona perang (channel 3), kemungkinan dibunuh pemain lain"** (atau ditambah "sebelumnya mati di zona
+    perang" kalau mati dalam 20 menit terakhir lalu terjadi hal lain, mis. koneksi terputus).
 - **Captcha otomatis (tanpa AI, tanpa internet)**: kalau jendela "Verify Captcha" muncul, muncul **notifikasi Windows**
   dan jendela bot dibawa ke depan. Angkanya dibaca dua cara yang dibandingkan per angka: contoh gambar angka 0-9
   (template matching) dan OCR Windows. Selama captcha terbuka bot tidak menekan tombol apa pun.
+  - **Notifikasi hasil**: setiap jawaban memunculkan notifikasi Windows dengan jendela, akun, karakter, dan nomor
+    percobaan (mis. "percobaan 2/3"), plus **gambar captcha-nya** (kotak isian kelihatan). ✅ benar → notifikasi singkat tanpa suara. ❌ salah / salah ketik / ⚠ tidak
+    terbaca → dengan suara, plus "Bot mencoba lagi" atau, kalau percobaan habis, "ISI CAPTCHA MANUAL sekarang".
+    Semua notifikasi captcha ikut sakelar Pengaturan → Captcha → "Notifikasi Windows".
   - **Model captcha** (dikenali otomatis dari isi panel & tombolnya; kolom **Model** di Excel):
     | Tulisan di captcha | Model di Excel | Yang dilakukan bot |
     |---|---|---|
@@ -94,7 +122,7 @@ build-installer.bat 1.0.1
 ```
 - Hasilnya `installer/LunaHuntingBot-Setup-<versi>.exe`. Bagikan file ini saja.
 - **Naikkan nomor versi setiap rilis.** Pakai format `MAJOR.MINOR.PATCH`: perbaikan bug = PATCH, fitur baru = MINOR.
-  Rilis terakhir: **1.4.1** (2026-12-07): captcha model baru (angka warna lain, pilih gambar yang sama / yang beda / tombol menyala); baca angka lebih akurat (6/8/9, aturan suara OCR) dan ketik satu per satu + cek kotak sebelum OK; kolom Model & "Isi kotak sebelum OK" di Excel; nama karakter di judul jendela; buka beberapa akun sekaligus; jeda chat 20 detik dengan hitung mundur.
+  Rilis terakhir: **1.5.0** (2026-12-09): overlay peta (titik berburu + lingkaran radius di atas peta zona yang terbuka — radius merah transparan + titik tengah merah pekat); buff cek-aktif (saat mulai, buff yang ikonnya masih tampil tidak dipasang ulang — ikon tiap buff dipelajari otomatis, bisa dimatikan di tab Buff); tombol "pilih diri sendiri" (F1) kini per-buff (centang per baris, bukan global); dialog pilih akun saat buka bot bisa atur nomor karakter/channel/server; perbaikan lag saat buka banyak window (refresh overlay dipangkas); hindari FIELD BOSS; captcha-log pindah ke folder program (tidak terhapus saat update).
 - Setelah installer jadi, unggah ke GitHub Releases:
   `gh release create v<versi> installer/LunaHuntingBot-Setup-<versi>.exe --title "Luna Hunting Bot <versi>" --notes "..."`
 - Skrip ini build PyInstaller ke `build/installer-dist/` (terpisah dari `dist/`, jadi data Anda di `dist/` aman

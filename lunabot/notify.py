@@ -15,22 +15,32 @@ _SCRIPT = r"""
 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null
 $x = New-Object Windows.Data.Xml.Dom.XmlDocument
 $x.LoadXml(@'
-<toast duration="long"><visual><binding template="ToastGeneric"><text>{title}</text><text>{body}</text></binding></visual><audio src="ms-winsoundevent:Notification.Reminder"/></toast>
+<toast duration="{duration}"><visual><binding template="ToastGeneric"><text>{title}</text><text>{body}</text>{image}</binding></visual>{audio}</toast>
 '@)
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{app}').Show([Windows.UI.Notifications.ToastNotification]::new($x))
 """
 
 
-def toast(title, body):
+def toast(title, body, quiet=False, image=None):
+    """quiet: no sound and a short toast (good news: nothing to do). image: picture file shown under the text
+    (e.g. the captcha that was answered)."""
     try:
+        from pathlib import Path
+        img = ""
+        if image and Path(image).exists():
+            img = f'<image src="{escape(Path(image).resolve().as_uri(), {chr(34): "&quot;"})}"/>'
+        audio = '<audio silent="true"/>' if quiet else '<audio src="ms-winsoundevent:Notification.Reminder"/>'
         script = (_SCRIPT.replace("{title}", escape(title)).replace("{body}", escape(body))
-                  .replace("{app}", _APP_ID))
+                  .replace("{app}", _APP_ID).replace("{audio}", audio).replace("{image}", img)
+                  .replace("{duration}", "short" if quiet else "long"))
         enc = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
         subprocess.Popen(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                           "-EncodedCommand", enc], creationflags=0x08000000,     # CREATE_NO_WINDOW
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception as e:
         log.debug("Notifikasi Windows gagal: %s", e)
+    if quiet:
+        return
     try:
         import winsound
         winsound.MessageBeep(0x30)                      # MB_ICONEXCLAMATION sound, also when toasts are off
@@ -59,3 +69,9 @@ def bring_to_front(hwnd):
         u.FlashWindowEx(ctypes.byref(fi))
     except Exception as e:
         log.debug("Jendela tidak bisa dibawa ke depan: %s", e)
+
+
+def who(slot, account=None, character=""):
+    """ "Jendela #2 · zaqmlp01 · Naotsugu": which game a notification is about (several windows may run)."""
+    acc = (account or {}).get("username") if isinstance(account, dict) else account
+    return " · ".join(p for p in (f"Jendela #{slot}", acc or "", character or "") if p)

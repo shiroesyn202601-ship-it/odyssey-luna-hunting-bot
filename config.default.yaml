@@ -14,7 +14,7 @@ skills:
 - {enabled: true, key: '1', cooldown: 1.2, cast_time: 1.0}
 buffs: []   # contoh: - {enabled: true, key: '5', interval: 600, cast_time: 1.5}  (interval dalam detik)
 hunt_area: {enabled: true, radius: 30}   # berburu di sekitar titik saat Mulai; lewat radius -> monster dihabisi, lalu langsung balik ke titik
-buff_options: {pre_key: F1, pre_delay: 0.2}   # tekan F1 (pilih diri sendiri) dulu, jeda 0.2 dtk, baru tombol buff
+buff_options: {pre_key: F1, pre_delay: 0.1, check_active: true}   # tombol "pilih diri sendiri" sebelum buff (dicentang per-buff), jeda 0.1 dtk; check_active: saat mulai, buff yang ikonnya masih tampil tidak dipasang ulang
 targeting:
   mode: key
   target_key: tab
