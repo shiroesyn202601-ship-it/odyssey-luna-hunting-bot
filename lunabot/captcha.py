@@ -899,10 +899,10 @@ class Solver:
             if now - getattr(self, "_miss_at", 0.0) < 15:
                 return
             self._miss_at = now
-            from .config import CAPTCHA_ROOT
-            p = CAPTCHA_ROOT / "kalib-captcha-miss.png"
+            from . import diag
+            p = diag.path("kalib-captcha-miss.png")
             if frame is not None and frame.size:
-                cv2.imwrite(str(p), frame)
+                diag.save("kalib-captcha-miss.png", frame)
             log.warning("Kotak teks game aktif tapi jendela captcha TIDAK dikenali (judul 'Verify Captcha' tidak "
                         "cocok dengan template). Jika ini captcha, kirim gambar: %s", p)
         except Exception:

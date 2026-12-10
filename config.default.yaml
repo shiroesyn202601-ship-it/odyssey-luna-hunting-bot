@@ -9,9 +9,9 @@ calibration: {browser: null, window: null}
 potions:
   hp: {enabled: true, key: C+9, threshold: 0.5, cooldown: 1.5}
   mp: {enabled: true, key: C+0, threshold: 0.3, cooldown: 1.5}
-skills:
-- {enabled: true, key: '2', cooldown: 10.0, cast_time: 1.0}
-- {enabled: true, key: '1', cooldown: 1.2, cast_time: 1.0}
+skills:   # when: any=kapan saja | multi=AoE, hanya saat monster sekitar >= mobs | single=fokus, hanya saat < mobs
+- {enabled: true, key: '2', cooldown: 10.0, cast_time: 1.0, when: multi, mobs: 2}
+- {enabled: true, key: '1', cooldown: 1.2, cast_time: 1.0, when: any, mobs: 2}
 buffs: []   # contoh: - {enabled: true, key: '5', interval: 600, cast_time: 1.5, target_on: true, target: F1}  (interval dalam detik; target F1=diri sendiri, F2..F7=anggota party)
 hunt_area: {enabled: true, radius: 30}   # berburu di sekitar titik saat Mulai; lewat radius -> monster dihabisi, lalu langsung balik ke titik
 buff_options: {pre_delay: 0.1, check_active: true}   # pre_delay: jeda setelah pilih target sebelum buff (dtk); check_active: saat mulai, buff yang ikonnya masih tampil tidak dipasang ulang. (Target per-buff kini di tiap buff: target_on + target F1..F7)
@@ -23,6 +23,7 @@ targeting:
   - - [85, 60, 180]
     - [105, 200, 255]
   monster_blob: {min_area: 250, max_area: 6000, min_size: 20, max_size: 120}
+  aoe_radius: 250.0         # jarak (pixel) menghitung monster di sekitar untuk kondisi skill AoE/Fokus
   max_time_per_target: 25.0
   roam_after_failures: 3.0
   roam_radius: 250.0

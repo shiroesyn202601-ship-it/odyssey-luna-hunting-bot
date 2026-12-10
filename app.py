@@ -27,6 +27,52 @@ from lunabot.worker import BotWorker
 
 SLOT_KEYS = [str(i) for i in range(1, 10)] + ["0"] + [f"C+{i}" for i in range(1, 10)] + ["C+0"]
 TARGET_KEYS = [f"F{i}" for i in range(1, 8)]        # F1 = diri sendiri, F2..F7 = anggota party ke-1..6
+# kondisi rotasi skill: label di UI -> nilai di config. AoE = tembak saat monster banyak; Fokus = saat sedikit
+SKILL_WHEN = {"Selalu": "any", "AoE": "multi", "Fokus": "single"}
+
+# panduan verifikasi di game asli, ditampilkan di jendela dalam aplikasi (versi lengkap: PANDUAN-VERIFIKASI.md)
+VERIFY_GUIDE = """Pastikan bot membaca layar game dengan tepat sebelum ditinggal lama. Lakukan sekali per \
+karakter / map baru. Semua berkas diagnostik ada di folder "diagnostik/" (tombol "Buka folder diagnostik" di \
+bawah). Untuk uji aman pakai akun test, jangan akun utama.
+
+0. SIAPKAN
+   • Buka game, login, masuk ke map.
+   • Klik Kalibrasi sekali.
+   • Aktifkan Setelan → Tampilan → "Tandai area di preview" (kotak penanda muncul di atas game).
+
+1. BAR HP / MP & EXP (OCR)
+   • Kotak HP (merah) & MP (biru) harus pas di bar HP/MP kiri atas.
+   • Angka di kartu HP/MP harus SAMA dengan angka asli di game; EXP % mendekati nilai game.
+   • Diagnostik: diagnostik/kalib-vitals.png
+
+2. TARGET MONSTER
+   • Tekan Tab ke monster. Kotak TARGET harus menyala hijau di bar HP monster dan berkurang saat diserang.
+   • Nama monster terbaca: diagnostik/nama-monster/
+
+3. SKILL & ROTASI
+   • Tab Log menampilkan tiap serangan. Untuk KONDISI AoE/Fokus, Log menyebut "Serang AoE (n monster)" /
+     "Serang fokus (n monster)" — pastikan n masuk akal.
+   • Jumlah monster dibaca dari warna (Setelan → Berburu). Kalau warna belum disetel, kondisi diabaikan
+     (skill nembak seperti "Selalu").
+
+4. BUFF
+   • Chip "Ikon buff dipelajari" di atas jadi ✔ setelah buff pertama. Diagnostik: diagnostik/kalib-buff.png
+
+5. PETA & TITIK BERBURU
+   • Klik Mulai, buka peta dunia (W). Titik + radius merah harus di posisi karakter yang benar.
+   • Diagnostik: diagnostik/kalib-map.png, kalib-map-walk.png
+
+6. CAPTCHA
+   • "Verify Captcha" dijawab otomatis (cek Log + log captcha Excel). Kalau tak dikenali, bot menyimpan
+     diagnostik/kalib-captcha-miss.png — kirim gambar itu.
+
+7. LOGIN OTOMATIS
+   • Kalau login macet / layar tak dikenali, dump di diagnostik/login/
+
+KALAU ADA YANG SALAH
+   Klik "Buat laporan (zip)" di bawah → file laporan-diagnostik-<tanggal>.zip muncul di folder program.
+   Kirim zip itu ke pembuat bot.
+"""
 MODES = {"Chrome milik bot  ★": "browser", "Chrome biasa": "window"}
 MODE_INFO = {
     "browser": (
@@ -234,6 +280,7 @@ class App(ctk.CTk):
         self._captcha_count = 0         # captcha windows seen this session
         self._dash = None               # the "Semua Jendela" dashboard window, when open
         self._wizard = None             # the first-run guide window, when open
+        self._vguide = None             # the in-game verification guide window, when open
         self.after(250, self.refresh_preview)
         self.after(1500, self._publish_state_loop)   # share this window's live status with the dashboard
         self.after(300, self._map_overlay_loop)     # draw the map overlay on its own fast, light loop
@@ -725,9 +772,9 @@ class App(ctk.CTk):
     def _hint(self, parent, text):
         return ctk.CTkLabel(parent, text=text, wraplength=self._wrap, justify="left", font=F(12), text_color=MUTED)
 
-    # (title, width, weight) — TOMBOL & COOLDOWN stretch to fill the panel; ✕ stays fixed at the right
-    _SKILL_COLS = [("#", 22, 0), ("IKON", 34, 0), ("AKTIF", 44, 0), ("TOMBOL", 80, 1),
-                   ("COOLDOWN (dtk)", 90, 1), ("", 28, 0)]
+    # (title, width, weight) — TOMBOL & KONDISI stretch to fill the panel; ✕ stays fixed at the right
+    _SKILL_COLS = [("#", 20, 0), ("IKON", 32, 0), ("AKTIF", 38, 0), ("TOMBOL", 64, 1),
+                   ("CD (dtk)", 64, 0), ("KONDISI", 82, 1), ("≥MOB", 44, 0), ("", 26, 0)]
 
     @staticmethod
     def _config_cols(frame, cols):
@@ -771,6 +818,10 @@ class App(ctk.CTk):
                       hover_color=BORDER, border_width=1, border_color=BORDER, font=F(12, "bold"),
                       command=lambda: self._add_skill_row({"key": "3", "cooldown": 5})).pack(
             anchor="w", pady=(4, 2))
+        self._note(tab, "Skill ditembak dari atas ke bawah (prioritas). KONDISI: Selalu = kapan saja; "
+                        "AoE = hanya saat monster di sekitar ≥ angka ≥MOB; Fokus = hanya saat monster < angka itu. "
+                        "Jumlah monster dibaca dari warna (Setelan → Berburu); kalau warna belum disetel, kondisi "
+                        "diabaikan (skill tetap nembak seperti 'Selalu').")
 
     # (title, width, weight) — only TOMBOL stretches to absorb slack; value cols stay small; ✕ fixed at the right
     _BUFF_COLS = [("#", 22, 0), ("IKON", 34, 0), ("AKTIF", 44, 0), ("TOMBOL", 78, 1), ("TARGET", 48, 0),
@@ -846,21 +897,33 @@ class App(ctk.CTk):
         f = ctk.CTkFrame(self.skill_frame, fg_color=SURFACE2, corner_radius=8)
         f.pack(fill="x", pady=3)
         self._config_cols(f, self._SKILL_COLS)
+        when_label = next((k for k, v in SKILL_WHEN.items() if v == str(s.get("when", "any")).lower()), "Selalu")
         row = {"frame": f, "enabled": ctk.BooleanVar(value=s.get("enabled", True)),
-               "key": ctk.StringVar(value=str(s.get("key", "1"))), "icon": s.get("icon", "")}
+               "key": ctk.StringVar(value=str(s.get("key", "1"))), "icon": s.get("icon", ""),
+               "when": ctk.StringVar(value=when_label)}
         cw = [c for _, c, _ in self._SKILL_COLS]
         row["num"] = ctk.CTkLabel(f, text="", font=F(13, "bold"), text_color=GOLD)
         row["num"].grid(row=0, column=0, padx=(4, 0), pady=5)
         row["_img"] = self._slot_icon(row["icon"], 26)
         ctk.CTkLabel(f, text="", image=row["_img"]).grid(row=0, column=1, padx=4)
         ctk.CTkCheckBox(f, text="", width=24, height=24, variable=row["enabled"]).grid(row=0, column=2, padx=4)
-        ctk.CTkOptionMenu(f, values=SLOT_KEYS, variable=row["key"], width=cw[3], height=28).grid(
-            row=0, column=3, padx=4, sticky="ew")
+        ctk.CTkOptionMenu(f, values=SLOT_KEYS, variable=row["key"], width=cw[3], height=28, font=F(11)).grid(
+            row=0, column=3, padx=3, sticky="ew")
         row["cooldown"] = ctk.CTkEntry(f, width=cw[4], height=28, border_width=1, justify="center")
         row["cooldown"].insert(0, str(s.get("cooldown", 1.0)))
-        row["cooldown"].grid(row=0, column=4, padx=4, sticky="ew")
-        ctk.CTkButton(f, text="✕", width=28, height=28, fg_color="transparent", hover_color="#5a2a3a",
-                      text_color=RED, command=lambda: self._remove_skill_row(row)).grid(row=0, column=5, padx=4)
+        row["cooldown"].grid(row=0, column=4, padx=3, sticky="ew")
+        row["mobs"] = ctk.CTkEntry(f, width=cw[6], height=28, border_width=1, justify="center")
+        row["mobs"].insert(0, str(int(s.get("mobs", 2) or 2)))
+
+        def sync_mobs(*_):
+            row["mobs"].configure(state="normal" if SKILL_WHEN.get(row["when"].get(), "any") != "any" else "disabled")
+        ctk.CTkOptionMenu(f, values=list(SKILL_WHEN), variable=row["when"], width=cw[5], height=28, font=F(11),
+                          dynamic_resizing=False, command=lambda _v: sync_mobs()).grid(
+            row=0, column=5, padx=3, sticky="ew")
+        row["mobs"].grid(row=0, column=6, padx=3, sticky="ew")
+        sync_mobs()
+        ctk.CTkButton(f, text="✕", width=cw[7], height=28, fg_color="transparent", hover_color="#5a2a3a",
+                      text_color=RED, command=lambda: self._remove_skill_row(row)).grid(row=0, column=7, padx=3)
         self.skill_rows.append(row)
         self._renumber_skills()
 
@@ -960,6 +1023,21 @@ class App(ctk.CTk):
         self.cal_hint = ctk.CTkLabel(tab, text="", font=F(11), text_color=MUTED, anchor="w",
                                      wraplength=self._wrap - 20, justify="left")
         self.cal_hint.pack(anchor="w", padx=4, pady=(0, 6))
+        ctk.CTkButton(tab, text="📖  Panduan verifikasi di game", height=30, corner_radius=8, font=F(12, "bold"),
+                      fg_color=SURFACE2, hover_color=ACCENT, border_width=1, border_color=BORDER,
+                      command=self.open_verify_guide).pack(fill="x", pady=(0, 6))
+        # diagnostics: one folder for every kalib-*.png / log the bot writes, + a zip to send to the maker
+        drow = ctk.CTkFrame(tab, fg_color="transparent")
+        drow.pack(fill="x", pady=(0, 8))
+        dbtn = dict(height=28, corner_radius=8, font=F(11, "bold"), fg_color=SURFACE2, hover_color=ACCENT,
+                    border_width=1, border_color=BORDER)
+        ctk.CTkButton(drow, text="📁 Buka folder diagnostik", command=self._open_diag_folder, **dbtn).pack(
+            side="left", expand=True, fill="x", padx=(0, 4))
+        ctk.CTkButton(drow, text="📦 Buat laporan (zip)", command=self._make_diag_report, **dbtn).pack(
+            side="left", expand=True, fill="x", padx=(4, 0))
+        self.diag_status = ctk.CTkLabel(tab, text="", font=F(10), text_color=MUTED, anchor="w",
+                                        wraplength=self._wrap - 20, justify="left")
+        self.diag_status.pack(anchor="w", padx=4, pady=(0, 6))
 
         # --- session chart: EXP % gained + kills over time ---
         ctk.CTkLabel(tab, text="GRAFIK SESI", font=F(10, "bold"), text_color=GOLD).pack(anchor="w", padx=2)
@@ -1194,6 +1272,32 @@ class App(ctk.CTk):
         except Exception as e:
             messagebox.showerror("Luna Hunting Bot", f"Gagal membuka log captcha:\n\n{e}", parent=self)
 
+    def _open_diag_folder(self):
+        """Buka folder diagnostik (semua kalib-*.png, dump login, nama monster) di Explorer."""
+        from lunabot import diag
+        try:
+            os.startfile(str(diag.dir_for()))
+        except Exception as e:
+            messagebox.showerror("Luna Hunting Bot", f"Gagal membuka folder diagnostik:\n\n{e}", parent=self)
+
+    def _make_diag_report(self):
+        """Kemas folder diagnostik + log jadi satu .zip untuk dikirim ke pembuat bot, lalu buka Explorer."""
+        from lunabot import diag
+        if getattr(self, "diag_status", None) is not None:
+            self.diag_status.configure(text="Membuat laporan…", text_color=MUTED)
+            self.update_idletasks()
+        p = diag.report_zip()
+        if p is None:
+            if getattr(self, "diag_status", None) is not None:
+                self.diag_status.configure(text="Gagal membuat laporan (tidak ada data diagnostik?).", text_color=AMBER)
+            return
+        if getattr(self, "diag_status", None) is not None:
+            self.diag_status.configure(text=f"Laporan dibuat: {p.name} (di folder program).", text_color=GREEN)
+        try:
+            os.startfile(str(p.parent))
+        except Exception:
+            pass
+
     # ----- monsters to avoid (one list for every character and map, used from the next Tab on) -----
     def _build_avoid(self, pg):
         top = ctk.CTkFrame(pg, fg_color="transparent")
@@ -1417,7 +1521,9 @@ class App(ctk.CTk):
     def collect_settings(self) -> dict:
         cfg = copy.deepcopy(self.cfg)
         cfg["skills"] = [{"enabled": r["enabled"].get(), "key": r["key"].get(),
-                          "cooldown": _num(r["cooldown"].get(), 1.0), "icon": r.get("icon", "")}
+                          "cooldown": _num(r["cooldown"].get(), 1.0), "icon": r.get("icon", ""),
+                          "when": SKILL_WHEN.get(r["when"].get(), "any"),
+                          "mobs": int(min(20, max(1, _num(r["mobs"].get(), 2))))}
                          for r in self.skill_rows]
         for kind, w in self.pot.items():
             cfg.setdefault("potions", {})[kind] = {
@@ -1788,6 +1894,14 @@ class App(ctk.CTk):
             self._wizard.focus_force()
             return
         self._wizard = WizardWindow(self)
+
+    def open_verify_guide(self):
+        """Tampilkan panduan verifikasi di game dalam jendela teks; tombol untuk membuka doc lengkap juga ada."""
+        if getattr(self, "_vguide", None) is not None and self._vguide.winfo_exists():
+            self._vguide.lift()
+            self._vguide.focus_force()
+            return
+        self._vguide = VerifyGuide(self)
 
     def _update_title(self, bot):
         """Logged in: "v<versi> · Luna Hunting Bot - <character>" (name read over the HP bar), so the windows of
@@ -3403,7 +3517,8 @@ class WizardWindow(ctk.CTkToplevel):
              "▶  Mulai berburu", lambda a: a.start(), lambda a: bool(a.worker.running)),
             ("Selesai 🎉",
              "Bot sedang berburu. Tips: aktifkan 'Tandai area di preview' (Setelan → Tampilan) untuk melihat "
-             "apa yang dibaca bot, dan atur skill/potion/buff di tab masing-masing.",
+             "apa yang dibaca bot, atur skill/potion/buff di tab masing-masing, dan baca "
+             "'📖 Panduan verifikasi di game' di tab 📊 Statistik untuk memastikan bot membaca HUD dengan benar.",
              None, None, None),
         ]
         head = ctk.CTkFrame(self, fg_color=TITLE, corner_radius=10, border_width=1, border_color=BORDER)
@@ -3514,6 +3629,46 @@ class WizardWindow(ctk.CTkToplevel):
         self.destroy()
 
 
+class VerifyGuide(ctk.CTkToplevel):
+    """Jendela panduan verifikasi di game asli (teks dari VERIFY_GUIDE), + tombol buka folder diagnostik
+    dan dokumen lengkap di GitHub."""
+
+    DOC_URL = "https://github.com/shiroesyn202601-ship-it/odyssey-luna-hunting-bot/blob/main/PANDUAN-VERIFIKASI.md"
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title("Luna Hunting Bot — Panduan verifikasi di game")
+        self.configure(fg_color=BG)
+        self.geometry("620x640")
+        self.minsize(460, 400)
+        ico = config.BUNDLE / "icon.ico"
+        if ico.exists():
+            self.after(250, lambda: self.iconbitmap(str(ico)))
+        ctk.CTkLabel(self, text="📖  Panduan verifikasi di game asli", font=F(16, "bold"), text_color=GOLD).pack(
+            anchor="w", padx=16, pady=(14, 4))
+        box = ctk.CTkTextbox(self, font=F(12), corner_radius=10, border_width=1, wrap="word")
+        box.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        box.insert("1.0", VERIFY_GUIDE)
+        box.configure(state="disabled")
+        bar = ctk.CTkFrame(self, fg_color="transparent")
+        bar.pack(fill="x", padx=14, pady=(0, 12))
+        b = dict(height=32, corner_radius=9, font=F(12, "bold"), fg_color=SURFACE2, hover_color=ACCENT,
+                 border_width=1, border_color=BORDER)
+        ctk.CTkButton(bar, text="📁 Buka folder diagnostik", command=app._open_diag_folder, **b).pack(
+            side="left", padx=(0, 6))
+        ctk.CTkButton(bar, text="🌐 Dokumen lengkap", command=lambda: webbrowser.open(self.DOC_URL), **b).pack(
+            side="left")
+        ctk.CTkButton(bar, text="Tutup", width=90, height=32, corner_radius=9, font=F(12, "bold"),
+                      command=self.destroy).pack(side="right")
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.update_idletasks()
+        x = app.winfo_rootx() + 80
+        y = app.winfo_rooty() + 60
+        self.geometry(f"620x640+{x}+{y}")
+        self.after(60, lambda: (self.lift(), self.focus_force()))
+
+
 def _short_duration(sec):
     """5400 -> '1j 30m', 552 -> '9m 12d', 40 -> '40d', > 4 days -> '>99j'."""
     sec = int(sec)
@@ -3561,6 +3716,9 @@ SKILL_DIFF_FIELDS = [
     _onoff,
     lambda d: f"tombol menjadi {d.get('key')}",
     lambda d: f"cooldown menjadi {_fmt_num(d.get('cooldown'))} detik",
+    lambda d: ("kondisi: AoE (≥%d monster)" % int(d.get('mobs', 2) or 2)) if d.get('when') == 'multi'
+    else ("kondisi: fokus (<%d monster)" % int(d.get('mobs', 2) or 2)) if d.get('when') == 'single'
+    else "kondisi: selalu nembak",
 ]
 BUFF_DIFF_FIELDS = [
     _onoff,

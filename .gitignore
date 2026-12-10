@@ -20,6 +20,9 @@ avoid-*.yaml
 
 # screenshot & log uji coba
 calib/
+calib-login/
+diagnostik/
+laporan-diagnostik-*.zip
 backup-build-*/
 karakter/
 .last_backup
@@ -27,4 +30,6 @@ nama-karakter-terbaca.png
 captcha-log/
 buff-icons/
 kalib-*.png
+kalib-nama-monster.txt
+kalib-map-samples.txt
 loc.png

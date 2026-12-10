@@ -241,15 +241,12 @@ class AutoLogin:
             return
         self._dump_at = now + 2.5
         try:
-            from .config import ROOT
-            d = ROOT / "calib-login"
-            d.mkdir(parents=True, exist_ok=True)
-            p = d / ("stuck-%s-%02d.png" % (time.strftime("%H%M%S"), self._dumps))
-            cv2.imwrite(str(p), frame)
+            from . import diag
+            diag.save("stuck-%s-%02d.png" % (time.strftime("%H%M%S"), self._dumps), frame, sub="login")
             self._dumps += 1
             if self._dumps == 1:
                 log.info("Layar login tak dikenali -> gambar mentah disimpan di %s (kirim ke pembuat bot "
-                         "untuk membuat template bahasa baru).", d)
+                         "untuk membuat template bahasa baru).", diag.dir_for("login"))
         except Exception as e:
             log.debug("Simpan frame login gagal: %s", e)
 
