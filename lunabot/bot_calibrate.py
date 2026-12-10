@@ -273,10 +273,9 @@ class CalibrateMixin:
             exp = vision.find_exp_bar(frame, cal["regions"]["hp_bar"], cal["regions"]["mp_bar"])
             if exp:
                 cal["regions"]["exp_bar"] = exp
-                try:
-                    cal["colors"]["exp_bar"] = vision.derive_hsv_ranges(frame, exp)
-                except ValueError:
-                    cal["colors"]["exp_bar"] = vision.EXP_COLORS
+                # the EXP bar is always the same orange -> use that fixed colour, never derive it from the region.
+                # Deriving read BLUE when EXP was low (the empty track dominates), which made the bar read 100%.
+                cal["colors"]["exp_bar"] = vision.EXP_COLORS
                 log.info("Bar EXP terkalibrasi di %s", exp)
             else:
                 log.info("Bar EXP tak terlihat sekarang (EXP ~0%%?) -> dicari otomatis nanti dari posisi HP/MP.")

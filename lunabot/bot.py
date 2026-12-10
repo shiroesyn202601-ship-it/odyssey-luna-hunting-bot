@@ -352,7 +352,9 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
                 log.info("Bar EXP ditemukan di %s", reg)
         if not reg:
             return None
-        value = vision.bar_ratio(frame, reg, self.colors.get("exp_bar") or vision.EXP_COLORS)
+        # always the fixed orange: a per-session derived colour was unreliable (read blue when EXP was low ->
+        # the bar then showed 100%). This also repairs old configs that stored that wrong (blue) colour.
+        value = vision.bar_ratio(frame, reg, vision.EXP_COLORS)
         if track:
             self.exp.update(value)
         self.stats["exp"] = value
