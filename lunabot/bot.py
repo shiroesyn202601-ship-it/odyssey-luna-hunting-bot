@@ -97,6 +97,7 @@ class HuntingBot:
         self._preview_at = 0.0
         self.map_view = None            # geometry of the open zone map (canvas + player pin) for the overlay, or None
         self._overlay_hold = None       # frozen (home_px, radius_px, cur, k) so the circle stays still when idle
+        self._overlay_k = None          # zone-map scale (px per map unit) for the overlay, fit from pin samples
         self._map_tick_at = 0.0
         self._map_diag_at = 0.0
         self.map_k = 1.0                # world-map pixels per map unit; refined once the arrow is seen moving
@@ -2419,13 +2420,6 @@ class HuntingBot:
         if not pin or not self.home:
             self._overlay_hold = None
             return
-        # C: a circle drawn with the 1.0 scale GUESS is the wrong size and would visibly jump the moment the real
-        # scale is learned -> don't draw the ring yet. Instead flag "scanning" so the UI shows a radar sweep on the
-        # player pin while the scale is still being learned (it is learned once the bot walks on the world map).
-        if not self.map_k_learned:
-            self._overlay_hold = None
-            info["scanning"] = True
-            return
         cur = None
         try:
             cur = self.coords(frame)
@@ -2433,7 +2427,17 @@ class HuntingBot:
             cur = None
         if not cur:
             return
-        k = float(getattr(self, "map_k", 1.0) or 1.0)
+        # C: the ring needs a real scale (px per map unit). Prefer the overlay's own scale, fit from the pin
+        # samples collected as the character moves with the map open; fall back to the navigation scale once a
+        # world-map walk taught it. Until we have one, draw nothing and flag "scanning" so the UI shows a radar
+        # sweep on the pin. A circle drawn with the 1.0 guess would be the wrong size and jump once the scale lands.
+        k = self._overlay_k
+        if not k and self.map_k_learned:
+            k = float(self.map_k or 0.0)
+        if not k:
+            self._overlay_hold = None
+            info["scanning"] = True
+            return
         hx, hy = self.home["pos"]
         raw_home = (pin[0] + (hx - cur[0]) * k, pin[1] - (hy - cur[1]) * k)
         raw_rad = max(4.0, self.acfg["radius"] * k)
@@ -2449,9 +2453,38 @@ class HuntingBot:
             info["home_px"], info["radius_px"] = raw_home, raw_rad
             self._overlay_hold = (raw_home, raw_rad, cur, k)
 
+    def _fit_overlay_scale(self, samples):
+        """Estimate the zone-map scale (pixels per map unit) for the overlay from the (world, pin) pairs collected
+        while the map is open, so the radius ring can be drawn without waiting for a world-map walk. One isotropic
+        scale k, with pin_x ~ +k*world_x and pin_y ~ -k*world_y (north-up map), by least squares over both axes.
+        Needs the player to have moved a little (spread in the coords); until then _overlay_k stays None (radar)."""
+        n = len(samples)
+        if n < 4:
+            return
+        wxs = [w[0] for w, _ in samples]
+        wys = [w[1] for w, _ in samples]
+        if (max(wxs) - min(wxs)) + (max(wys) - min(wys)) < 8:   # barely moved: not enough to measure a scale yet
+            return
+        mwx, mwy = sum(wxs) / n, sum(wys) / n
+        mpx = sum(p[0] for _, p in samples) / n
+        mpy = sum(p[1] for _, p in samples) / n
+        sxx = syy = sxpx = sypy = 0.0
+        for (wx, wy), (px, py) in samples:
+            dwx, dwy = wx - mwx, wy - mwy
+            sxx += dwx * dwx
+            syy += dwy * dwy
+            sxpx += dwx * (px - mpx)
+            sypy += dwy * (py - mpy)
+        denom = sxx + syy
+        if denom <= 0:
+            return
+        k = (sxpx - sypy) / denom
+        if 0.05 < k < 50:                       # sane pixels-per-unit -> trust it
+            self._overlay_k = k
+
     def _record_map_sample(self, frame, info):
         """Collect (world coordinate, player-pin pixel) pairs while the map is open -> fits the world->pixel
-        scale later (per zone) for drawing the home point + radius. Saved to kalib-map-samples.txt for tuning."""
+        scale (per zone) for drawing the home point + radius. Saved to kalib-map-samples.txt for tuning."""
         pin = info.get("pin")
         if not pin:
             return
@@ -2466,6 +2499,7 @@ class HuntingBot:
             return                                  # too close to one we already have: no new information
         samples.append((tuple(world), tuple(pin)))
         del samples[:-300]
+        self._fit_overlay_scale(samples)
         try:
             from .config import ROOT
             name = ""
