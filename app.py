@@ -1,6 +1,7 @@
 """Luna Hunting Bot - aplikasi Windows (UI)."""
 import copy
 import logging
+import math
 import os
 import queue
 import re
@@ -217,22 +218,36 @@ class App(ctk.CTk):
         img = None
         try:
             # seguiemj glyphs render at fixed bitmap sizes (109 px); draw big then downscale sharp.
-            draw_px = 109
+            # Draw on a canvas bigger than the glyph so nothing clips at the edges, crop to the real
+            # ink, then scale KEEPING ASPECT RATIO into a size×size box (plain resize to a square
+            # stretches non-square glyphs like 👁️ until they look huge / cut off).
+            draw_px = 96
             font = ImageFont.truetype("C:/Windows/Fonts/seguiemj.ttf", draw_px)
-            canvas = Image.new("RGBA", (draw_px, draw_px), (0, 0, 0, 0))
+            big = draw_px * 2
+            canvas = Image.new("RGBA", (big, big), (0, 0, 0, 0))
             d = ImageDraw.Draw(canvas)
-            d.text((draw_px // 2, draw_px // 2), ch, font=font,
-                   embedded_color=True, anchor="mm")
+            d.text((big // 2, big // 2), ch, font=font, embedded_color=True, anchor="mm")
             bbox = canvas.getbbox()
             if bbox:
                 canvas = canvas.crop(bbox)
-            canvas = canvas.resize((size, size), Image.LANCZOS)
+            w, h = canvas.size
+            inset = max(2, round(size * 0.12))          # keep the glyph a touch smaller than the box so it
+            box = size - inset * 2                       # never touches / clips the edge
+            scale = box / max(w, h)
+            nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
+            canvas = canvas.resize((nw, nh), Image.LANCZOS)
+            # width fixed (consistent horizontal centering), height trimmed to the glyph + a small pad so the
+            # label underneath sits close to the icon instead of under a tall square of empty space
+            pad = max(1, inset // 2)
+            out = Image.new("RGBA", (size, nh + pad * 2), (0, 0, 0, 0))
+            out.paste(canvas, ((size - nw) // 2, pad), canvas)
+            canvas = out
             if dim:
                 r, g, b, al = canvas.split()
                 grey = Image.merge("RGB", (r, g, b)).convert("L")          # monochrome
                 al = al.point(lambda p: int(p * 0.45))                     # faded
                 canvas = Image.merge("RGBA", (grey, grey, grey, al))
-            img = ctk.CTkImage(light_image=canvas, dark_image=canvas, size=(size, size))
+            img = ctk.CTkImage(light_image=canvas, dark_image=canvas, size=canvas.size)
         except Exception:
             img = None
         cls._emoji_cache[key] = img
@@ -286,8 +301,9 @@ class App(ctk.CTk):
         self.status_badge = StatusBadge(self)   # small: "bot aktif", camera turns on / paused (countdown)
         self.map_overlay = MapOverlay(self)     # translucent radius area over the open world map
         self.map_center = MapCenter(self)       # dense red dot at the hunting spot, above the faint radius area
+        self.map_radar = MapRadar(self)         # radar sweep on the pin while the map scale is still being learned
         self._ov_fr = self._ov_info = None      # cache: last frame detect_map ran on + its result (per-frame, not per-tick)
-        self._popups = (self.toast, self.feed, self.status_badge, self.map_overlay, self.map_center)
+        self._popups = (self.toast, self.feed, self.status_badge, self.map_overlay, self.map_center, self.map_radar)
         self._badge_state = None
         self._toast_job = None
         self.game_hidden = bool(ui.get("hide_game", False))
@@ -439,13 +455,13 @@ class App(ctk.CTk):
         row.pack(fill="x", pady=(gap, 0))
         ghost = dict(height=52, corner_radius=9, fg_color=SURFACE, hover_color=SURFACE2, border_width=1,
                      border_color=BORDER, font=F(10, "bold"), text_color=TEXT, compound="top")
-        ic = 20  # colored-emoji icon size (rendered via Pillow, kept as CTkImage refs below)
+        ic = 25  # colored-emoji icon size (rendered via Pillow, kept as CTkImage refs below)
         # each icon: (bright, dimmed-monochrome) — _update_buttons swaps to the dim one when disabled
         self._ic_open = (self._emoji_image("🖥️", ic), self._emoji_image("🖥️", ic, dim=True))
         self._ic_cal = (self._emoji_image("🎯", ic), self._emoji_image("🎯", ic, dim=True))
         self._ic_reset = (self._emoji_image("🔄", ic), self._emoji_image("🔄", ic, dim=True))
         self._ic_hide = (self._emoji_image("🙈", ic), self._emoji_image("🙈", ic, dim=True))   # Sembunyikan
-        self._ic_show = (self._emoji_image("👁️", ic), self._emoji_image("👁️", ic, dim=True))   # Tampilkan
+        self._ic_show = (self._emoji_image("👀", ic), self._emoji_image("👀", ic, dim=True))   # Tampilkan
         self.btn_open = ctk.CTkButton(row, text="Buka Game", image=self._ic_open[0],
                                       command=self.open_game, **ghost)
         self.btn_cal = ctk.CTkButton(row, text="Kalibrasi", image=self._ic_cal[0],
@@ -673,7 +689,7 @@ class App(ctk.CTk):
             self._add_skill_row(s)
         ctk.CTkButton(tab, text="＋  Tambah skill", width=150, height=28, corner_radius=10, fg_color=SURFACE2,
                       hover_color=BORDER, border_width=1, border_color=BORDER, font=F(12, "bold"),
-                      command=lambda: self._add_skill_row({"key": "3", "cooldown": 5, "cast_time": 1.0})).pack(
+                      command=lambda: self._add_skill_row({"key": "3", "cooldown": 5})).pack(
             anchor="w", pady=(4, 2))
 
     # (title, width, weight) — only TOMBOL stretches to absorb slack; value cols stay small; ✕ fixed at the right
@@ -698,7 +714,7 @@ class App(ctk.CTk):
             self._add_buff_row(b)
         ctk.CTkButton(tab, text="＋  Tambah buff", width=150, height=28, corner_radius=10, fg_color=SURFACE2,
                       hover_color=BORDER, border_width=1, border_color=BORDER, font=F(12, "bold"),
-                      command=lambda: self._add_buff_row({"key": "5", "interval": 600, "cast_time": 1.5})).pack(
+                      command=lambda: self._add_buff_row({"key": "5", "interval": 600})).pack(
             anchor="w", pady=(4, 2))
 
     def _add_buff_row(self, b):
@@ -714,8 +730,7 @@ class App(ctk.CTk):
         row = {"frame": f, "enabled": ctk.BooleanVar(value=b.get("enabled", True)),
                "key": ctk.StringVar(value=str(b.get("key", "5"))), "icon": b.get("icon", ""),
                "target_on": ctk.BooleanVar(value=bool(b.get("target_on", b.get("pre", True)))),
-               "target": ctk.StringVar(value=tgt),
-               "cast_time": _num(b.get("cast_time", 1.5), 1.5)}      # cast tetap disimpan, inputnya dihilangkan
+               "target": ctk.StringVar(value=tgt)}
         cw = [c for _, c, _ in self._BUFF_COLS]
         row["num"] = ctk.CTkLabel(f, text="", font=F(13, "bold"), text_color=GOLD)
         row["num"].grid(row=0, column=0, padx=(4, 0), pady=5)
@@ -752,8 +767,7 @@ class App(ctk.CTk):
         f.pack(fill="x", pady=3)
         self._config_cols(f, self._SKILL_COLS)
         row = {"frame": f, "enabled": ctk.BooleanVar(value=s.get("enabled", True)),
-               "key": ctk.StringVar(value=str(s.get("key", "1"))), "icon": s.get("icon", ""),
-               "cast_time": _num(s.get("cast_time", 1.0), 1.0)}      # cast tetap disimpan, inputnya dihilangkan
+               "key": ctk.StringVar(value=str(s.get("key", "1"))), "icon": s.get("icon", "")}
         cw = [c for _, c, _ in self._SKILL_COLS]
         row["num"] = ctk.CTkLabel(f, text="", font=F(13, "bold"), text_color=GOLD)
         row["num"].grid(row=0, column=0, padx=(4, 0), pady=5)
@@ -1078,9 +1092,10 @@ class App(ctk.CTk):
 
     # ----- accounts (auto login) -----
     # (title, minsize, weight) — USERNAME/PASSWORD/SERVER stretch to fill the row (no empty gap on the right),
-    # SERVER/KAR/CH kept wide enough that the dropdown value + arrow never clips.
-    _ACC_COLS = (("⠿", 20, 0), ("#", 18, 0), ("USERNAME", 96, 3), ("PASSWORD", 78, 2),
-                 ("SERVER", 80, 1), ("KAR.", 54, 0), ("CH.", 54, 0), ("", 30, 0))
+    # SERVER/KAR/CH kept wide enough that the dropdown value + arrow never clips. The grip ⠿ turns gold for
+    # the account this window logs in with (no separate # column).
+    _ACC_COLS = (("⠿", 22, 0), ("USERNAME", 92, 3), ("PASSWORD", 74, 2),
+                 ("SERVER", 78, 1), ("KAR.", 50, 0), ("CH.", 50, 0), ("", 28, 0))
 
     def _build_accounts(self, parent):
         data = accounts.load()
@@ -1091,9 +1106,9 @@ class App(ctk.CTk):
         self.auto_login_var = ctk.BooleanVar(value=data["auto_login"])
         ctk.CTkSwitch(box, text="Saat Buka Game: login, pilih server, karakter & channel sendiri",
                       variable=self.auto_login_var, font=F(12)).pack(anchor="w", padx=10, pady=(6, 2))
-        self._hint(box, "Kuning = akun jendela ini.  KAR. = karakter ke- dari kiri.  CH. 3 = War Zone.  "
-                        "Seret gagang ⠿ untuk ubah urutan (nomor = jendela #), lalu Simpan. Pengaturan bot ikut "
-                        "karakternya, bukan nomor jendela.  Password terenkripsi.").pack(anchor="w", padx=10, pady=(0, 6))
+        self._hint(box, "Gagang ⠿ kuning = akun jendela ini.  KAR. = karakter ke- dari kiri.  CH. 3 = War Zone.  "
+                        "Seret gagang ⠿ untuk ubah urutan, lalu Simpan. Pengaturan bot ikut "
+                        "karakternya, bukan urutan baris.  Password terenkripsi.").pack(anchor="w", padx=10, pady=(0, 6))
         box.winfo_children()[-1].configure(wraplength=self._wrap - 60, font=F(11))
         head = ctk.CTkFrame(box, fg_color="transparent")
         head.pack(fill="x", padx=8)
@@ -1123,28 +1138,26 @@ class App(ctk.CTk):
         widths = [ms for _, ms, _ in self._ACC_COLS]
         grip = ctk.CTkLabel(row, text="⠿", width=widths[0], font=F(14, "bold"), text_color=MUTED, cursor="hand2")
         grip.grid(row=0, column=0, padx=2)
-        num = ctk.CTkLabel(row, text="", width=widths[1], font=F(13, "bold"))
-        num.grid(row=0, column=1, padx=2)
-        user = ctk.CTkEntry(row, width=widths[2], height=28, border_width=1, placeholder_text="username")
+        user = ctk.CTkEntry(row, width=widths[1], height=28, border_width=1, placeholder_text="username")
         user.insert(0, a["username"])
-        user.grid(row=0, column=2, padx=2, sticky="ew")
-        pw = ctk.CTkEntry(row, width=widths[3], height=28, border_width=1, show="•", placeholder_text="password")
+        user.grid(row=0, column=1, padx=2, sticky="ew")
+        pw = ctk.CTkEntry(row, width=widths[2], height=28, border_width=1, show="•", placeholder_text="password")
         pw.insert(0, a["password"])
-        pw.grid(row=0, column=3, padx=2, sticky="ew")
+        pw.grid(row=0, column=2, padx=2, sticky="ew")
         opt = dict(height=28, font=F(12, "bold"), dynamic_resizing=False)
-        server = ctk.CTkOptionMenu(row, width=widths[4], values=["1 SG", "2 ID", "3 TH"], **opt)
+        server = ctk.CTkOptionMenu(row, width=widths[3], values=["1 SG", "2 ID", "3 TH"], **opt)
         server.set(["1 SG", "2 ID", "3 TH"][a["server"] - 1])
-        server.grid(row=0, column=4, padx=2, sticky="ew")
-        char = ctk.CTkOptionMenu(row, width=widths[5], values=[str(i) for i in range(1, 6)], **opt)
+        server.grid(row=0, column=3, padx=2, sticky="ew")
+        char = ctk.CTkOptionMenu(row, width=widths[4], values=[str(i) for i in range(1, 6)], **opt)
         char.set(str(a["character"]))
-        char.grid(row=0, column=5, padx=2, sticky="ew")
-        chan = ctk.CTkOptionMenu(row, width=widths[6], values=["1", "2", "3"], **opt)
+        char.grid(row=0, column=4, padx=2, sticky="ew")
+        chan = ctk.CTkOptionMenu(row, width=widths[5], values=["1", "2", "3"], **opt)
         chan.set(str(a["channel"]))
-        chan.grid(row=0, column=6, padx=2, sticky="ew")
-        r = {"frame": row, "grip": grip, "num": num, "user": user, "pw": pw, "server": server, "char": char,
+        chan.grid(row=0, column=5, padx=2, sticky="ew")
+        r = {"frame": row, "grip": grip, "user": user, "pw": pw, "server": server, "char": char,
              "chan": chan}
-        ctk.CTkButton(row, text="✕", width=widths[7], height=28, fg_color="transparent", hover_color="#5a2a3a",
-                      text_color=RED, command=lambda: self._remove_account_row(r)).grid(row=0, column=7, padx=2)
+        ctk.CTkButton(row, text="✕", width=widths[6], height=28, fg_color="transparent", hover_color="#5a2a3a",
+                      text_color=RED, command=lambda: self._remove_account_row(r)).grid(row=0, column=6, padx=2)
         grip.bind("<ButtonPress-1>", lambda e, rr=r: self._acc_drag_start(rr))
         grip.bind("<B1-Motion>", lambda e, rr=r: self._acc_drag_motion(rr, e))
         grip.bind("<ButtonRelease-1>", lambda e, rr=r: self._acc_drag_end(rr))
@@ -1185,9 +1198,9 @@ class App(ctk.CTk):
 
     def _number_account_rows(self):
         own = (self.worker.account or {}).get("username")
-        for i, r in enumerate(self.acc_rows, start=1):
+        for r in self.acc_rows:
             mine = bool(own) and r["user"].get().strip() == own   # the account this window logs in with
-            r["num"].configure(text=str(i), text_color=GOLD if mine else MUTED)
+            r["grip"].configure(text_color=GOLD if mine else MUTED)
 
     def _collect_accounts(self):
         return {"auto_login": self.auto_login_var.get(),
@@ -1210,8 +1223,7 @@ class App(ctk.CTk):
     def collect_settings(self) -> dict:
         cfg = copy.deepcopy(self.cfg)
         cfg["skills"] = [{"enabled": r["enabled"].get(), "key": r["key"].get(),
-                          "cooldown": _num(r["cooldown"].get(), 1.0), "cast_time": r.get("cast_time", 1.0),
-                          "icon": r.get("icon", "")}
+                          "cooldown": _num(r["cooldown"].get(), 1.0), "icon": r.get("icon", "")}
                          for r in self.skill_rows]
         for kind, w in self.pot.items():
             cfg.setdefault("potions", {})[kind] = {
@@ -1220,7 +1232,7 @@ class App(ctk.CTk):
                 "cooldown": _num(w["cooldown"].get(), 1.5)}
         cfg["buffs"] = [{"enabled": r["enabled"].get(), "key": r["key"].get(),
                          "interval": max(10.0, _num(r["interval"].get(), 10) * 60),
-                         "cast_time": r.get("cast_time", 1.5), "icon": r.get("icon", ""),
+                         "icon": r.get("icon", ""),
                          "target_on": r["target_on"].get(), "target": r["target"].get()}
                         for r in self.buff_rows]
         cfg["buff_options"] = {"pre_delay": 0.1,   # jeda tetap (disembunyikan)
@@ -1272,6 +1284,11 @@ class App(ctk.CTk):
         new["calibration"] = self.worker.cfg.get("calibration", new.get("calibration"))
         mode_changed = (new["mode"] != self.cfg.get("mode") or
                         (new.get("ui") or {}).get("combined", True) != (self.cfg.get("ui") or {}).get("combined", True))
+        # tulis ke Log (panel kanan) apa saja skill/buff yang barusan diubah, sebelum self.cfg ditimpa
+        log = logging.getLogger("lunabot")
+        for line in (_diff_rows(self.cfg.get("skills") or [], new.get("skills") or [], "skill", SKILL_DIFF_FIELDS) +
+                     _diff_rows(self.cfg.get("buffs") or [], new.get("buffs") or [], "buff", BUFF_DIFF_FIELDS)):
+            log.info(line)
         self.cfg = new
         config.save(new)
         accounts.save(self._collect_accounts())
@@ -1661,9 +1678,10 @@ class App(ctk.CTk):
                 if info:
                     bot._add_overlay_geometry(fr, info)
                 self._ov_fr, self._ov_info = fr, info
-            if not info or not info.get("home_px"):
+            if not info or not info.get("canvas") or not (info.get("home_px") or info.get("scanning")):
                 self.map_overlay.hide()
                 self.map_center.hide()
+                self.map_radar.hide()
                 return
             fh, fw = fr.shape[:2]
             gx, gy = self.game_host.winfo_rootx(), self.game_host.winfo_rooty()
@@ -1671,18 +1689,27 @@ class App(ctk.CTk):
             if fw <= 0 or fh <= 0 or gw <= 0 or gh <= 0:
                 self.map_overlay.hide()
                 self.map_center.hide()
+                self.map_radar.hide()
                 return
             sx, sy = gw / fw, gh / fh
             cx, cy, cw, ch = info["canvas"]
-            hxp, hyp = info["home_px"]
-            r = float(info.get("radius_px") or 8) * sx
             ox, oy, ow, oh = gx + cx * sx, gy + cy * sy, cw * sx, ch * sy
-            lx, ly = (hxp - cx) * sx, (hyp - cy) * sy
-            self.map_overlay.show(ox, oy, ow, oh, lx, ly, r)       # faint translucent radius area
-            self.map_center.show(ox, oy, ow, oh, lx, ly)           # dense red dot on top, centred on the spot
+            if info.get("home_px"):                                # scale known -> the real home point + radius ring
+                hxp, hyp = info["home_px"]
+                r = float(info.get("radius_px") or 8) * sx
+                lx, ly = (hxp - cx) * sx, (hyp - cy) * sy
+                self.map_overlay.show(ox, oy, ow, oh, lx, ly, r)   # faint translucent radius area
+                self.map_center.show(ox, oy, ow, oh, lx, ly)       # dense red dot on top, centred on the spot
+                self.map_radar.hide()
+            else:                                                  # scale not learned yet -> radar sweep on the pin
+                px, py = info["pin"]
+                self.map_radar.show(ox, oy, ow, oh, (px - cx) * sx, (py - cy) * sy)
+                self.map_overlay.hide()
+                self.map_center.hide()
         except Exception:
             self.map_overlay.hide()
             self.map_center.hide()
+            self.map_radar.hide()
 
     def _update_buttons(self, w, bot, stats):
         """Each button is usable only when what it does makes sense now (game open, in a map, calibrated)."""
@@ -2360,6 +2387,78 @@ class MapCenter(tk.Toplevel):
         self._pos = self._at = None
 
 
+class MapRadar(tk.Toplevel):
+    """Animated radar sweep drawn on the player pin while the open-map scale is still being learned -- i.e. before
+    the real radius ring can be placed (Opsi C). A see-through, click-through window over the map canvas like
+    MapOverlay. _update_map_overlay calls show() ~7x/s; each call advances the sweep one step."""
+    KEY = "#010203"                              # see-through background
+    COLOR = "#39ff6a"                            # radar green
+    STEP = 20                                    # degrees the sweep turns per frame (~full turn every ~2.5 s)
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.withdraw()
+        self.overrideredirect(True)
+        self.transient(app)
+        self.configure(bg=self.KEY)
+        self.attributes("-transparentcolor", self.KEY)
+        self.attributes("-alpha", 0.5)
+        self.canvas = tk.Canvas(self, bg=self.KEY, highlightthickness=0, bd=0)
+        self.canvas.pack(fill="both", expand=True)
+        self._pos = self._size = None
+        self._ang = 0
+
+    def _style(self):
+        try:
+            import ctypes
+            hwnd = int(self.wm_frame(), 16)
+            u = ctypes.windll.user32
+            u.GetWindowLongW.restype = ctypes.c_long
+            ex = u.GetWindowLongW(hwnd, -20)
+            want = 0x08000000 | 0x00000080 | 0x00000020     # layered | no-activate | click-through
+            if ex & want != want:
+                u.SetWindowLongW(hwnd, -20, ctypes.c_long(ex | want))
+        except Exception:
+            pass
+
+    def show(self, x, y, w, h, cx, cy):
+        """Window over the map canvas at screen (x, y), size w x h; draw an animated radar sweep centred on the
+        player pin at canvas-local (cx, cy). Redraws (and advances the sweep) every call; clipped to the canvas."""
+        w, h = max(1, int(round(w))), max(1, int(round(h)))
+        if self._size != (w, h):
+            self.canvas.configure(width=w, height=h)
+            self._size = (w, h)
+        cx, cy = int(round(cx)), int(round(cy))
+        R = max(22, min(72, min(w, h) // 2 - 4))
+        self._ang = (self._ang - self.STEP) % 360               # turn clockwise
+        c = self.canvas
+        c.delete("all")
+        for rr in (R // 3, 2 * R // 3, R):                      # concentric range rings
+            c.create_oval(cx - rr, cy - rr, cx + rr, cy + rr, outline=self.COLOR, width=1)
+        c.create_line(cx - R, cy, cx + R, cy, fill=self.COLOR, width=1)     # cross-hair
+        c.create_line(cx, cy - R, cx, cy + R, fill=self.COLOR, width=1)
+        c.create_arc(cx - R, cy - R, cx + R, cy + R, start=self._ang, extent=42,
+                     style="pieslice", fill=self.COLOR, outline="")          # sweeping wedge
+        rad = math.radians(self._ang + 42)
+        c.create_line(cx, cy, cx + R * math.cos(rad), cy - R * math.sin(rad),
+                      fill="#d7ffe0", width=2)                                # bright leading edge
+        c.create_oval(cx - 3, cy - 3, cx + 3, cy + 3, fill=self.COLOR, outline="")   # centre blip
+        if self._pos != (int(x), int(y)):
+            self.geometry(f"+{int(round(x))}+{int(round(y))}")
+            self._pos = (int(x), int(y))
+        if self.state() == "withdrawn":
+            self.deiconify()
+        self.lift()
+        self._style()
+        _stack_on_owner(self, self.app)
+
+    def hide(self):
+        if self.state() != "withdrawn":
+            self.withdraw()
+        self._pos = None
+
+
 class StartupPicker(ctk.CTkToplevel):
     """Shown when the app is opened by hand (double-click / shortcut): which saved profile/account this window
     opens with. One button per account (the one this window would use by default is highlighted), or open with
@@ -2659,6 +2758,61 @@ def _num(s, default):
         return float(str(s).replace(",", "."))
     except ValueError:
         return default
+
+
+def _fmt_num(v):
+    """1.0 -> "1", 1.5 -> "1.5" (buang nol di belakang supaya enak dibaca di Log)."""
+    try:
+        return f"{float(v):g}"
+    except (TypeError, ValueError):
+        return str(v)
+
+
+def _onoff(d):
+    return "diaktifkan" if d.get("enabled", True) else "dinonaktifkan"
+
+
+# Tiap fungsi menerima satu dict skill/buff dan mengembalikan satu frasa yang menjelaskan nilainya;
+# bila frasa untuk versi lama != versi baru, berarti field itu berubah dan frasa barunya dipakai di Log.
+SKILL_DIFF_FIELDS = [
+    _onoff,
+    lambda d: f"tombol menjadi {d.get('key')}",
+    lambda d: f"cooldown menjadi {_fmt_num(d.get('cooldown'))} detik",
+]
+BUFF_DIFF_FIELDS = [
+    _onoff,
+    lambda d: f"tombol menjadi {d.get('key')}",
+    lambda d: f"jeda menjadi {_fmt_num(float(d.get('interval', 600)) / 60)} menit",
+    lambda d: (f"target menjadi {d.get('target')}" if d.get("target_on") else "target dimatikan"),
+]
+
+
+def _diff_rows(old, new, label, fields):
+    """Bandingkan dua daftar baris (skill/buff) per posisi dan susun baris Log perubahan.
+    1 baris berubah -> rinci (field + nilai barunya); >1 baris -> daftar nomornya saja.
+    Baris ditambah/dihapus dihitung sebagai perubahan juga."""
+    changes = {}  # nomor baris (mulai 1) -> daftar frasa
+    for i in range(max(len(old), len(new))):
+        num = i + 1
+        o = old[i] if i < len(old) else None
+        n = new[i] if i < len(new) else None
+        if n is None:
+            changes[num] = ["dihapus"]
+        elif o is None:
+            changes[num] = ["ditambahkan"]
+        else:
+            phrases = [f(n) for f in fields if f(o) != f(n)]
+            if phrases:
+                changes[num] = phrases
+    if not changes:
+        return []
+    if len(changes) == 1:
+        num, phrases = next(iter(changes.items()))
+        if phrases in (["ditambahkan"], ["dihapus"]):        # baris baru / dihapus: kalimatnya dibalik
+            return [f"{label.capitalize()} {num} {phrases[0]}, tersimpan."]
+        return [f"Perubahan {label} {num}, {', '.join(phrases)} tersimpan."]
+    nums = ", ".join(str(k) for k in sorted(changes))
+    return [f"Perubahan pada {label} {nums} tersimpan."]
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ log = logging.getLogger("lunabot")
 PREVIEW_INTERVAL = 0.12           # seconds between live-preview grabs while the bot waits
 MAP_FRAME_INTERVAL = 0.2          # seconds between frame refreshes while the map overlay is being watched
                                   # (5 Hz: enough for the overlay to react; 20 Hz hammered CDP/Chrome -> lag with 2 windows)
+BUFF_LEARN_SETTLE = 0.8           # seconds to let a buff's icon appear before learning it (first cast only)
 
 REST_DEFAULTS = {                # (no resting by sitting any more: sitting doesn't regenerate faster in this game)
     "potion_fail_count": 4,     # potion presses without the bar rising -> "potion empty"
@@ -82,7 +83,7 @@ class HuntingBot:
         self.last_frame = None
         self.preview_frame = None       # newest picture for the UI (also refreshed while waiting)
         self._kb_check_at = 0.0
-        self._next_action_at = 0.0      # no skill / buff key before this (cast time + gap of the last one)
+        self._next_action_at = 0.0      # no skill / buff key before this (the gap after the last one)
         self.home = None                # hunting spot {"pos": (x, y), "map": signature}, set on the first start
         self.homing = None              # walking back to it (nav state)
         self.home_block_until = 0.0
@@ -95,8 +96,12 @@ class HuntingBot:
         self.actions = collections.deque(maxlen=8)   # (time, key/click, why, count): chat-like list over the game
         self._preview_at = 0.0
         self.map_view = None            # geometry of the open zone map (canvas + player pin) for the overlay, or None
+        self._overlay_hold = None       # frozen (home_px, radius_px, cur, k) so the circle stays still when idle
         self._map_tick_at = 0.0
         self._map_diag_at = 0.0
+        self.map_k = 1.0                # world-map pixels per map unit; refined once the arrow is seen moving
+        self.map_k_learned = False      # True once map_k came from a real move (not the 1.0 guess)
+        self._map_walk_diag_at = 0.0    # throttle for the kalib-map-walk.png diagnostic
         self.apply_config(cfg)
 
     # ---------- config ----------
@@ -119,10 +124,16 @@ class HuntingBot:
         # settings are saved on every Start: keep the cooldown / buff timers of keys that are still there,
         # otherwise every resume re-cast all buffs at once (F1 + buff + Tab, over and over) instead of hitting
         old_skill = dict(zip((s["key"] for s in getattr(self, "skills", [])), getattr(self, "skill_ready_at", [])))
+        old_skill_cd = {s["key"]: float(s.get("cooldown", 1.0)) for s in getattr(self, "skills", [])}
         old_buff = dict(zip((b["key"] for b in getattr(self, "buffs", [])), getattr(self, "buff_ready_at", [])))
         old_buff_iv = {b["key"]: float(b.get("interval", 300)) for b in getattr(self, "buffs", [])}
         self.skills = [s for s in (cfg.get("skills") or []) if s.get("enabled", True) and s.get("key")]
-        self.skill_ready_at = [old_skill.get(s["key"], 0.0) for s in self.skills]
+        self.skill_ready_at = []        # keep each skill's running cooldown, but re-time it to the (maybe changed)
+        for s in self.skills:           # cooldown so lowering the number brings a long cooldown forward at once
+            ready = old_skill.get(s["key"], 0.0)
+            if ready and s["key"] in old_skill_cd:
+                ready = ready - old_skill_cd[s["key"]] + float(s.get("cooldown", 1.0))
+            self.skill_ready_at.append(ready)
         self.potion_ready_at = {"hp": 0.0, "mp": 0.0}
         self.buffs = [b for b in (cfg.get("buffs") or []) if b.get("enabled", True) and b.get("key")]
         self.buff_ready_at = []         # 0 -> cast once right after start
@@ -544,9 +555,9 @@ class HuntingBot:
                         kind.upper(), self.pot_miss[kind])
 
     def _wait_action_gap(self):
-        """Skills and buffs never overlap: each press waits for the previous one's cast time (done right after
-        it) plus this minimum gap, so a CAST value set a bit short in the settings still can't make the game
-        swallow the next key while the character is still casting."""
+        """Skills and buffs never overlap: each press waits this gap ("Jeda antar skill/buff") after the
+        previous one, so two keys are never sent back to back. Raise the gap if a long-casting skill makes
+        the game swallow the next key."""
         wait = self._next_action_at - time.time()
         if wait > 0:
             time.sleep(wait)
@@ -727,15 +738,14 @@ class HuntingBot:
                 self._skill_at = time.time()
                 self.buff_ready_at[i] = now + float(b.get("interval", 300))
                 self.stats["buffs"] += 1
-                self._sleep(float(b.get("cast_time", 1.0)))
-                if learn:               # the icon that just appeared in the bar = this buff's icon
+                if learn:               # first cast of a new buff: let its icon appear, then learn it
+                    self._sleep(BUFF_LEARN_SETTLE)
                     self._learn_buff_icon(b["key"], before, bar_geom)
-                if use_pre:             # the pre key selected the character itself: let go of that (no Tab here:
-                    self.reset_fight()  # which monster comes next is decided by the hunting rules)
+                if use_pre:             # the self-select is dropped right after (no extra wait: the buff fires on
+                    self.reset_fight()  # the keypress; which monster comes next is up to the hunting rules)
                     if self.has_target(self.grab()):
                         self.press(self.tcfg.get("clear_target_key") or "esc", "Lepas pilihan diri sendiri")
-                        time.sleep(0.2)
-                self._action_done()
+                self._action_done()     # only ONE "Jeda antar skill/buff" gap between buffs, not two
                 return True             # one buff per tick, so potions are still checked in between
         return False
 
@@ -755,21 +765,6 @@ class HuntingBot:
         self._last_thp = self.target_hp(f)
         self.use_skill()
 
-    def _cast_wait(self, dur):
-        """Wait the cast time, but look at the target bar meanwhile: the monster dead (bar gone) -> stop waiting,
-        the next monster is looked for at once (it waited the whole cast + gap first, a visible pause)."""
-        end = time.time() + max(0.0, dur + random.uniform(0, self.cfg["timing"].get("humanize", 0)))
-        while True:
-            left = end - time.time()
-            if left <= 0:
-                return
-            if left < 0.15:
-                time.sleep(left)
-                return
-            time.sleep(0.1)
-            if not self.has_target(self.grab()):
-                return
-
     def use_skill(self):
         """The first ready skill from the top of the list (priority); the others wait their turn."""
         now = time.time()
@@ -779,11 +774,7 @@ class HuntingBot:
                 self.press(s["key"], "Serang monster (skill)")
                 self._skill_at = time.time()
                 self.skill_ready_at[i] = time.time() + float(s.get("cooldown", 1.0))
-                cast = float(s.get("cast_time", 0.5))
-                self._cast_wait(cast)
-                # the next skill still waits for this cast (+ gap), even when the wait ended early (monster dead)
-                self._next_action_at = max(time.time(), self._skill_at + cast) + \
-                    float(self.cfg["timing"].get("action_gap", 0.3))
+                self._action_done()        # next key waits only the "Jeda antar skill/buff" gap
                 return
         self._sleep(0.2)
 
@@ -1336,18 +1327,36 @@ class HuntingBot:
             dm = math.hypot(mk[0] - prev[0][0], mk[1] - prev[0][1])
             if dc >= 15 and 0.2 < dm / dc < 5:
                 self.map_k = dm / dc
+                self.map_k_learned = True   # a real move: the scale is trusted from here on
         st["mk_prev"] = (mk, now_c)
-        k = getattr(self, "map_k", 1.0)
+        k = self.map_k
         # the exact spot isn't walkable (water, house, crowd)? try a little beside it on the next clicks
         ox, oy = ((0, 0), (0, 0), (4, 0), (-4, 0), (0, 4), (0, -4))[min(st.get("mw_tries", 0), 5)]
         gx, gy = goal[0] + ox, goal[1] + oy
         tx, ty = mk[0] + (gx - now_c[0]) * k, mk[1] - (gy - now_c[1]) * k   # map y grows upward
+        # BOOTSTRAP: until the scale is learned, k is only the 1.0 guess. A full-distance click with a wrong
+        # guess lands off walkable ground -> the character doesn't move -> the game never drops a destination
+        # icon and the scale is never learned: the "buka map, klik tak kena, tutup map" loop the user sees. The
+        # DIRECTION to the goal is correct whatever k is (the world map is north-up, no camera rotation), so step
+        # only a safe, modest pixel distance toward the goal: right around the arrow the ground is walkable, the
+        # character moves, and the next map open learns k from that move. Afterwards clicks go the full distance.
+        near = False
+        if not self.map_k_learned:
+            dpx = math.hypot(tx - mk[0], ty - mk[1])
+            cap = 70.0
+            if dpx > cap:
+                s = cap / dpx
+                tx, ty = mk[0] + (tx - mk[0]) * s, mk[1] + (ty - mk[1]) * s
+                near = True
         x0, y0, x1, y1 = self._map_area(f)
         cx, cy = min(max(tx, x0 + 4), x1 - 4), min(max(ty, y0 + 4), y1 - 4)
         edge = (cx, cy) != (tx, ty)             # goal beyond the picture: go as far as the edge first
         tx, ty = cx, cy
+        self._save_map_walk_diag(f, mk, (tx, ty), goal, near or not self.map_k_learned)
+        tag = " (mendekat dulu, skala map belum terukur)" if near else (
+            " (tepi map dulu, terlalu jauh)" if edge else "")
         self.click(int(round(tx)), int(round(ty)), "%s: klik map -> %s,%s%s" % (
-            purpose, goal[0], goal[1], " (tepi map dulu, terlalu jauh)" if edge else ""))
+            purpose, goal[0], goal[1], tag))
         self._sleep(0.4)
         self.press(self.MAP_KEY, f"Tutup world map ({purpose})")
         self._sleep(0.6)
@@ -1985,17 +1994,27 @@ class HuntingBot:
             if anchored and (outside or (self.homing and not self.homing.get("roam"))):
                 if not self.homing and now - getattr(self, "_target_seen_at", 0.0) < HOME_QUIET:
                     self.doing("Pastikan monster mati, lalu balik ke titik")     # no Tab, wait a moment
-                elif not outside and self.homing and not self.homing.get("leash") and self.acquire_target(frame):
+                    self._sleep(tick)
+                    return True
+                if not outside and self.homing and not self.homing.get("leash") and self.acquire_target(frame):
                     log.info("Ada monster di dekat (masih di dalam area) -> hajar dulu, lanjut balik setelahnya")
                     self.homing = None
                     self._after_kill = False
-                else:
-                    if not self.homing:
-                        self._start_homing(now, f"Di luar batas area (jarak {d:.0f} > {self.acfg['radius']:.0f}) "
-                                                f"-> balik ke titik berburu {tuple(self.home['pos'])}, hanya lawan "
-                                                f"monster yang menyerang")
-                    self._home_check(frame, now, after_kill=True)
-                    self._after_kill = False
+                    self.find_failures = 0
+                    self._engage()                      # serang langsung, jangan tunggu tick berikutnya
+                    return True
+                if not self.homing:
+                    self._start_homing(now, f"Di luar batas area (jarak {d:.0f} > {self.acfg['radius']:.0f}) "
+                                            f"-> balik ke titik berburu {tuple(self.home['pos'])}, hanya lawan "
+                                            f"monster yang menyerang")
+                walking = self._home_check(frame, now, after_kill=True)
+                self._after_kill = False
+                # begitu sampai di titik (tidak jalan lagi & sudah di dalam area): langsung cari & serang monster
+                # di tick yang sama, supaya tidak ada jeda sesaat setelah berhenti di titik awal
+                if not walking and not outside and self.acquire_target(frame):
+                    self.find_failures = 0
+                    self._engage()
+                    return True
                 self._sleep(tick)
                 return True
             if self.acquire_target(frame):
@@ -2398,6 +2417,14 @@ class HuntingBot:
         info["radius_px"] = None
         pin = info.get("pin")
         if not pin or not self.home:
+            self._overlay_hold = None
+            return
+        # C: a circle drawn with the 1.0 scale GUESS is the wrong size and would visibly jump the moment the real
+        # scale is learned -> don't draw the ring yet. Instead flag "scanning" so the UI shows a radar sweep on the
+        # player pin while the scale is still being learned (it is learned once the bot walks on the world map).
+        if not self.map_k_learned:
+            self._overlay_hold = None
+            info["scanning"] = True
             return
         cur = None
         try:
@@ -2408,8 +2435,19 @@ class HuntingBot:
             return
         k = float(getattr(self, "map_k", 1.0) or 1.0)
         hx, hy = self.home["pos"]
-        info["home_px"] = (pin[0] + (hx - cur[0]) * k, pin[1] - (hy - cur[1]) * k)
-        info["radius_px"] = max(4.0, self.acfg["radius"] * k)
+        raw_home = (pin[0] + (hx - cur[0]) * k, pin[1] - (hy - cur[1]) * k)
+        raw_rad = max(4.0, self.acfg["radius"] * k)
+        # A: hold the circle still while the player is standing (coords within 1 unit) and the result barely moved
+        # (the red-pin blob jitters a pixel or two per frame) -> ignore that wobble so it stays put at the spot;
+        # recompute only on a real move or when the scale just changed.
+        hold = self._overlay_hold
+        if (hold and hold[3] == k
+                and abs(hold[2][0] - cur[0]) <= 1 and abs(hold[2][1] - cur[1]) <= 1
+                and math.hypot(raw_home[0] - hold[0][0], raw_home[1] - hold[0][1]) <= 4.0):
+            info["home_px"], info["radius_px"] = hold[0], hold[1]
+        else:
+            info["home_px"], info["radius_px"] = raw_home, raw_rad
+            self._overlay_hold = (raw_home, raw_rad, cur, k)
 
     def _record_map_sample(self, frame, info):
         """Collect (world coordinate, player-pin pixel) pairs while the map is open -> fits the world->pixel
@@ -2441,6 +2479,38 @@ class HuntingBot:
                     f.write("%d,%d -> %d,%d\n" % (w[0], w[1], p[0], p[1]))
         except Exception:
             pass
+
+    def _save_map_walk_diag(self, frame, marker, target, goal, only_until_learned):
+        """Annotated picture of a WORLD-MAP walk click (the W map used to travel, not the overlay's zone map):
+        the assumed map area, the character arrow, and the pixel actually clicked. Saved to the project root so
+        it can be checked when the bot "opens the map, clicks nothing useful, closes it". Throttled; while the
+        scale is still being learned it is kept fresh every few seconds, then left alone."""
+        if only_until_learned and self.map_k_learned:
+            return
+        now = time.time()
+        if now < self._map_walk_diag_at:
+            return
+        self._map_walk_diag_at = now + 3.0
+        try:
+            from .config import ROOT
+            img = frame.copy()
+            x0, y0, x1, y1 = self._map_area(frame)
+            cv2.rectangle(img, (int(x0), int(y0)), (int(x1), int(y1)), (0, 255, 0), 2)
+            mx, my = int(marker[0]), int(marker[1])
+            cv2.circle(img, (mx, my), 7, (255, 0, 255), 2)                 # arrow (current position)
+            tx, ty = int(target[0]), int(target[1])
+            cv2.line(img, (tx - 10, ty), (tx + 10, ty), (0, 0, 255), 2)    # click target (red cross)
+            cv2.line(img, (tx, ty - 10), (tx, ty + 10), (0, 0, 255), 2)
+            cv2.line(img, (mx, my), (tx, ty), (0, 200, 255), 1)
+            label = "k=%.3f%s  panah=%s  klik=%s  tuju=%s,%s" % (
+                self.map_k, "" if self.map_k_learned else " (belum terukur)",
+                (mx, my), (tx, ty), goal[0], goal[1])
+            org = (int(x0), max(16, int(y0) - 8))
+            cv2.putText(img, label, org, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3)
+            cv2.putText(img, label, org, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+            cv2.imwrite(str(ROOT / "kalib-map-walk.png"), img)
+        except Exception as e:
+            log.warning("Simpan diagnostik jalan-peta gagal: %s", e)
 
     def _save_map_diag(self, frame, info):
         """Annotated picture of the open map (canvas box, tab box, player pin, read position) to the project
@@ -2599,10 +2669,10 @@ class HuntingBot:
                         pass
                 slot = [cx0, ry0, int(cell), int(ry1 - ry0)]
                 if is_buff:
-                    buffs.append({"enabled": filled, "key": key, "interval": 600, "cast_time": 1.5,
+                    buffs.append({"enabled": filled, "key": key, "interval": 600,
                                   "icon": icon_path, "slot": slot})
                 else:
-                    skills.append({"enabled": filled, "key": key, "cooldown": 1.0, "cast_time": 1.0,
+                    skills.append({"enabled": filled, "key": key, "cooldown": 1.0,
                                    "icon": icon_path, "slot": slot})
         nsk = sum(1 for s in skills if s["enabled"])
         nbf = sum(1 for b in buffs if b["enabled"])
@@ -2776,7 +2846,7 @@ class HuntingBot:
 
         # target bar: try once (no waiting) in case a monster is already selected/near, but it is NOT required
         # here -- the monster HP bar is learned automatically from the first target while hunting, and the real
-        # cooldowns/cast are measured then too (needs skills actually firing at a monster). So calibration right
+        # cooldowns are measured then too (needs skills actually firing at a monster). So calibration right
         # on entering the map, with no monster around, is enough for HP/MP/EXP + the skill & buff list.
         found = self._scan_target_bar(self.grab())
         if not found:                             # nudge: select the nearest, then look once more
@@ -2793,7 +2863,7 @@ class HuntingBot:
         else:
             cal["target_missing"] = True
             log.info("Bar HP monster belum terkalibrasi (tak ada monster di dekat) -> akan dipelajari otomatis "
-                     "saat ketemu monster pertama. Cooldown & cast skill/buff juga diukur saat itu.")
+                     "saat ketemu monster pertama. Cooldown skill juga diukur saat itu.")
         return cal
 
 

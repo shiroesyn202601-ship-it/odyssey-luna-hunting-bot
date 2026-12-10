@@ -412,7 +412,7 @@ class BotWorker(threading.Thread):
             self.hotbar_rev += 1
         config.save(self.cfg)
         self.bot.apply_config(self.cfg)
-        # cooldown & cast are NOT measured now (needs skills firing at a monster) -> defer to the hunt: the
+        # cooldown is NOT measured now (needs skills firing at a monster) -> defer to the hunt: the
         # first time hunting has a live target, measure a few times to settle on good values.
         self._measure_pending = ({"skills": self.cfg.get("skills") or [], "buffs": self.cfg.get("buffs") or []}
                                  if filled else None)
@@ -421,7 +421,7 @@ class BotWorker(threading.Thread):
         self.info("Kalibrasi berhasil" + ("" if cal["regions"].get("mp_bar") else " (MP tidak terbaca)")
                   + (f" — {len(self.cfg['skills'])} skill & {len(self.cfg['buffs'])} buff terisi dari skill bar"
                      if filled else "")
-                  + (" — cooldown & cast diukur otomatis nanti saat berburu ketemu monster" if filled else "")
+                  + (" — cooldown diukur otomatis nanti saat berburu ketemu monster" if filled else "")
                   + (" — bar monster dipelajari otomatis saat ketemu monster pertama" if cal.get("target_missing")
                      else ""))
         log.info("Kalibrasi berhasil: HP=%s MP=%s Target=%s", cal["regions"]["hp_bar"],
