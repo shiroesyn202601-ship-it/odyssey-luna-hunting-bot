@@ -74,9 +74,60 @@ def set_account(username: str) -> None:
     """Note which game account this window logs in with ("" = none), so other windows can list free ones."""
     import json
     try:
-        _state_path(SLOT).write_text(json.dumps({"account": username or ""}), encoding="utf-8")
+        data = {}
+        p = _state_path(SLOT)
+        if p.exists():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8")) or {}
+            except (OSError, ValueError):
+                data = {}
+        data["account"] = username or ""
+        p.write_text(json.dumps(data), encoding="utf-8")
     except OSError:
         pass
+
+
+def publish(state: dict) -> None:
+    """Write this window's live status (status, HP/MP, kills, ...) to its state file, so the "Semua Jendela"
+    dashboard in any window can show every running copy at a glance. Keeps the "account" key other windows
+    read to list free accounts. Cheap: a tiny JSON file, written a few times a second at most."""
+    import json
+    import time as _time
+    try:
+        p = _state_path(SLOT)
+        data = {}
+        if p.exists():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8")) or {}
+            except (OSError, ValueError):
+                data = {}
+        data.update(state)
+        data["slot"] = SLOT
+        data["pid"] = os.getpid()
+        data["updated_at"] = _time.time()
+        p.write_text(json.dumps(data), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def all_states() -> list:
+    """Live status dicts for every running window (this one included), sorted by window number. Each dict
+    carries whatever publish() last wrote plus "slot"; a window that has not published yet still appears with
+    just its account. Used by the dashboard."""
+    import json
+    out = []
+    for n in range(1, MAX_SLOTS + 1):
+        p = _state_path(n)
+        if not p.exists() or not in_use(n):
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8")) or {}
+        except (OSError, ValueError):
+            continue
+        data["slot"] = n
+        out.append(data)
+    out.sort(key=lambda d: d.get("slot", 0))
+    return out
 
 
 def accounts_in_use() -> dict:
