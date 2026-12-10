@@ -360,6 +360,7 @@ class MapMixin:
         self._after_kill = False
         self.brk = None                 # the periodic pause counts from (re)start
         self._break_next = None
+        self._clear_target_on_start = True   # drop any leftover target (from before the pause) before hunting again
         if not self.home:
             return
         frame = self.grab()
@@ -368,7 +369,7 @@ class MapMixin:
             return
         dist = math.hypot(cur[0] - self.home["pos"][0], cur[1] - self.home["pos"][1])
         if dist > self.acfg["radius"]:
-            log.info("Karakter sekarang %.0f dari titik berburu lama %s -> titik baru di sini.",
+            log.info("Karakter %.0f dari titik lama %s -> titik baru di sini.",
                      dist, self.home["pos"])
             self.mark_home(frame, force=True)
 
@@ -390,10 +391,10 @@ class MapMixin:
             dist = math.hypot(cur[0] - self.home["pos"][0], cur[1] - self.home["pos"][1])
             tol, radius = max(self.acfg["tolerance"], self.MAP_NEAR), self.acfg["radius"]
             if dist > radius:
-                log.info("Terlalu jauh dari titik berburu (jarak %.0f) -> balik ke %s", dist, self.home["pos"])
+                log.info("Terlalu jauh dari titik (jarak %.0f) -> balik ke %s", dist, self.home["pos"])
                 until, leash = tol, True
             elif after_kill and dist > tol:
-                log.info("Tidak ada monster lagi -> balik ke titik berburu %s (jarak %.0f)", self.home["pos"], dist)
+                log.info("Tidak ada monster -> balik ke titik %s (jarak %.0f)", self.home["pos"], dist)
                 until, leash = tol, False
             else:
                 return False
@@ -407,7 +408,7 @@ class MapMixin:
                 return True
             self.homing = None
             if res == "arrived":
-                log.info("Sampai di titik tujuan dalam area -> cari monster")
+                log.info("Sampai titik tujuan -> cari monster")
             return res == "arrived"
         self.doing("balik ke titik berburu %s,%s" % tuple(self.home["pos"]))
         goal = home
@@ -421,14 +422,14 @@ class MapMixin:
             return True
         self.homing = None
         if res == "arrived":
-            log.info("Sudah di titik berburu %s -> cari monster", self.home["pos"])
+            log.info("Di titik berburu %s -> cari monster", self.home["pos"])
         elif res == "othermap":
-            log.warning("Karakter ada di map lain dari titik berburu -> fitur 'balik ke titik' dimatikan sampai "
+            log.warning("Karakter di map lain -> 'balik ke titik' dimatikan sampai "
                         "titik ditandai ulang.")
             self.home = None
             self.stats["home"] = None
         elif res == "timeout":
-            log.warning("Belum sampai ke titik berburu -> berburu di sini dulu, coba lagi 20 detik lagi.")
+            log.warning("Belum sampai titik berburu -> berburu di sini dulu, coba lagi 20 dtk.")
             self.home_block_until = now + 20
         else:
             self.home_block_until = now + 10

@@ -33,6 +33,7 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
         self.map_view = None            # geometry of the open zone map (canvas + player pin) for the overlay, or None
         self._overlay_hold = None       # frozen (home_px, radius_px, cur, k) so the circle stays still when idle
         self._overlay_k = None          # zone-map scale (px per map unit) for the overlay, fit from pin samples
+        self._clear_target_on_start = False   # on start/resume: drop a leftover target once before hunting
         self._map_tick_at = 0.0
         self._map_diag_at = 0.0
         self.map_k = 1.0                # world-map pixels per map unit; refined once the arrow is seen moving
@@ -485,7 +486,7 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
         if self.pot_miss[kind] >= self.rcfg["potion_fail_count"] and not self.pot_empty[kind]:
             self.pot_empty[kind] = True
             self.pot_recheck_at[kind] = now + self.rcfg["potion_recheck"]
-            log.warning("Potion %s sepertinya habis (%d kali diminum, bar tidak naik).",
+            log.warning("Potion %s sepertinya habis (%d x minum, bar tak naik).",
                         kind.upper(), self.pot_miss[kind])
 
     def _wait_action_gap(self):
@@ -631,7 +632,7 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
         if fighting:                    # buffs only before a fight / after a kill, never in the middle of one
             if any(now >= t for t in self.buff_ready_at) and not getattr(self, "_buff_wait_logged", False):
                 self._buff_wait_logged = True
-                log.info("Buff ditunda: monster yang diserang dibunuh dulu")
+                log.info("Buff ditunda -> bunuh monster dulu")
             return False
         self._buff_wait_logged = False
         for i, b in enumerate(self.buffs):
@@ -827,7 +828,7 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
         self.stats.update(hp=hp, mp=mp)
         p = (self.cfg.get("potions") or {}).get("hp") or {}
         if hp is not None and p.get("enabled", True) and p.get("key") and hp < p.get("threshold", 0):
-            log.warning("HP %.0f%% saat pemain chat -> kotak chat ditutup, minum potion dulu", hp * 100)
+            log.warning("HP %.0f%% saat chat -> tutup chat, minum potion dulu", hp * 100)
             self._chat_force = True
             try:
                 self.press("esc", "Tutup chat (HP rendah)")
@@ -840,7 +841,7 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
             return False
         if not getattr(self, "_chat_wait", False):
             self._chat_wait = True
-            log.info("Pemain sedang chat di game -> skill/klik bot ditahan sampai %g detik tanpa ketikan", CHAT_IDLE)
+            log.info("Pemain chat -> skill/klik ditahan sampai %g dtk tanpa ketikan", CHAT_IDLE)
             self._note("💬", "Pemain chat -> bot menunggu %g dtk" % CHAT_IDLE)
         left = self.chat_left()
         self.doing("Pemain sedang chat -> menunggu" + (" (%d dtk)" % int(left + 0.99) if left is not None else ""))
@@ -893,6 +894,18 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
         frame = self.grab()
         if self.captcha.check(frame):           # look again: the window may have opened during the steps above
             return True
+        # Start / resume: a target bar left selected from before (stale, or the one fought before the pause) would
+        # make the bot dump skills into it before ever pressing Tab -> drop it once so hunting begins clean with a
+        # fresh Tab. Only when a target is actually showing; otherwise just clear the flag and carry on.
+        if self._clear_target_on_start:
+            self._clear_target_on_start = False
+            if self.has_target(frame):
+                self.press(self.tcfg.get("clear_target_key") or "esc", "Mulai berburu: lepas target lama dulu")
+                self.was_targeting = False
+                self._last_thp = 0.0
+                self._fight_line = self._fight_frame = None
+                self._sleep(0.2)
+                return True
         if self._home_pending and not self.home and not self.death:
             self.mark_home(frame)               # coordinates weren't readable at Start: record the spot now
         hp, mp = self.read_bars(frame)
@@ -933,18 +946,18 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
                 # returning to spot (leash=True) + target just appeared (not yet attacked) + not being attacked
                 # → ESC to release, keep walking back; don't interrupt the return for a bystander monster
                 if not self.was_targeting and self.homing.get("leash") and not self._under_attack(now):
-                    log.info("Target baru muncul saat jalan balik (bukan penyerang) -> ESC, lanjut balik ke titik")
+                    log.info("Monster lain muncul saat balik (bukan penyerang) -> ESC, lanjut balik")
                     self.press(self.tcfg.get("clear_target_key") or "esc", "Lepas monster, lanjut balik ke titik")
                     self._sleep(0.2)
                     return True
-                log.info("Ada monster yang dilawan saat jalan -> bunuh dulu, lanjut jalan setelahnya")
+                log.info("Monster dilawan saat jalan -> bunuh dulu, lanjut setelahnya")
                 self.homing = None
             if now >= getattr(self, "_avoid_check_at", 0.0):
                 # a monster on the avoid list is never fought, also when it got targeted another way than the
                 # bot's Tab (clicked by the player, added with "+ Tambah" while fighting it, picked by the game)
                 self._avoid_check_at = now + 0.5
                 if self._is_bad_target(frame):
-                    log.info("Monster yang ditarget ada di daftar hindari -> lepas, cari monster lain")
+                    log.info("Target ada di daftar hindari -> lepas, cari lain")
                     self.press(self.tcfg.get("clear_target_key") or "esc", "Lepas monster yang dihindari")
                     self.target_since = self.target_low = self.target_progress_at = None
                     self.was_targeting = False
@@ -959,14 +972,14 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
                 if reason.startswith("HP monster"):
                     self._no_damage += 1
                     if self._no_damage % 3 == 0:
-                        msg = (f"{self._no_damage} monster berturut-turut tidak kena damage -> skill tidak keluar? "
-                               "Cek baris skill di game (halaman hotbar berubah / kosong?) & tombol skill di tab Skill")
+                        msg = (f"{self._no_damage} monster berturut-turut tanpa damage -> skill tak keluar? "
+                               "Cek baris skill di game (halaman hotbar?) & tombol di tab Skill")
                         log.warning(msg)
                         self._note("⚠", "Skill tidak kena! Cek baris skill (halaman 1?) / tombolnya")
                 if not self._remember_bad_target(frame, mp):
                     # not on the avoid list: a target is only let go when it is avoided (or for a buff) -> keep
                     # hitting it, check again after the same time
-                    log.info("%s -> tidak masuk daftar hindari, tetap diserang sampai mati", reason.split(" -> ")[0])
+                    log.info("%s -> tidak dihindari, serang terus sampai mati", reason.split(" -> ")[0])
                     self.target_progress_at = now
                     self.use_skill()
                     return True
@@ -990,15 +1003,15 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
                 self.was_targeting = False
                 self._fight_line = self._fight_frame = None
                 self.stats["lost"] = self.stats.get("lost", 0) + 1
-                log.info("Target lepas padahal HP monster masih %d%% (belum mati) -> tidak dihitung kill, "
-                         "cari/serang lagi", round(last_hp * 100))
+                log.info("Target lepas (HP masih %d%%, belum mati) -> tak dihitung kill, "
+                         "cari lagi", round(last_hp * 100))
                 self._lost_at = now
             elif self.was_targeting:
                 self.stats["kills"] += 1
                 try:
                     self._log_kill()
                 except Exception as e:          # the kill record must never stop the hunting
-                    log.warning("Catat kill gagal (%s) -> lanjut berburu. Total kill: %d", e, self.stats["kills"])
+                    log.warning("Catat kill gagal (%s) -> lanjut berburu. Total %d", e, self.stats["kills"])
                 self._no_damage = 0
                 self.was_targeting = False
                 self._after_kill = True
@@ -1018,7 +1031,7 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
             tick = self.cfg["timing"].get("tick", 0.15)
             if self._under_attack(now):
                 if self.homing:
-                    log.info("Diserang saat jalan -> lawan dulu monster yang menyerang, lanjut setelah aman")
+                    log.info("Diserang saat jalan -> lawan penyerang dulu")
                     self.homing = None
                 self.doing("Diserang -> cari penyerang")
                 if self.acquire_target(frame):
@@ -1044,16 +1057,15 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
                     self._sleep(tick)
                     return True
                 if not outside and self.homing and not self.homing.get("leash") and self.acquire_target(frame):
-                    log.info("Ada monster di dekat (masih di dalam area) -> hajar dulu, lanjut balik setelahnya")
+                    log.info("Ada monster di dekat (masih di area) -> hajar dulu, lanjut balik")
                     self.homing = None
                     self._after_kill = False
                     self.find_failures = 0
                     self._engage()                      # serang langsung, jangan tunggu tick berikutnya
                     return True
                 if not self.homing:
-                    self._start_homing(now, f"Di luar batas area (jarak {d:.0f} > {self.acfg['radius']:.0f}) "
-                                            f"-> balik ke titik berburu {tuple(self.home['pos'])}, hanya lawan "
-                                            f"monster yang menyerang")
+                    self._start_homing(now, f"Di luar area (jarak {d:.0f} > {self.acfg['radius']:.0f}) "
+                                            f"-> balik ke titik {tuple(self.home['pos'])}, lawan penyerang saja")
                 walking = self._home_check(frame, now, after_kill=True)
                 self._after_kill = False
                 # begitu sampai di titik (tidak jalan lagi & sudah di dalam area): langsung cari & serang monster
@@ -1074,7 +1086,7 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
                     d_now = (None if cur is None
                              else math.hypot(cur[0] - self.home["pos"][0], cur[1] - self.home["pos"][1]))
                     if d_now is not None and d_now > self.acfg["radius"]:
-                        log.info("Tab dapat monster tapi ternyata di luar area (%.0f > %d) -> ESC, balik ke titik",
+                        log.info("Monster dari Tab di luar area (%.0f > %d) -> ESC, balik ke titik",
                                  d_now, self.acfg["radius"])
                         self.press(self.tcfg.get("clear_target_key") or "esc",
                                    "Lepas monster, di luar area -> balik ke titik")
@@ -1133,7 +1145,7 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
             if now < self._break_next or self.has_target(frame):
                 return False                    # not yet / a monster is being fought: it is killed first
             self.brk = {"phase": "home", "since": now}
-            log.info("Sudah %g menit berburu -> balik ke titik awal, lalu jeda %g menit",
+            log.info("%g menit berburu -> balik ke titik awal, lalu jeda %g menit",
                      float(c["every_minutes"]), float(c.get("minutes", 2)))
         if self.has_target(frame):
             return False                        # fighting (an attacker): the normal rules kill it first
@@ -1157,7 +1169,7 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
                 self._note("‖", "Jeda %g menit di titik awal" % minutes)
                 return True
             if not self.homing or self.homing.get("roam"):
-                self._start_homing(now, f"Jeda berkala: jalan ke titik awal {tuple(self.home['pos'])} (jarak {d:.0f})",
+                self._start_homing(now, f"Jeda berkala -> jalan ke titik awal {tuple(self.home['pos'])} (jarak {d:.0f})",
                                    purpose="Ke titik awal untuk jeda")
             self.doing("Balik ke titik awal untuk jeda")
             res = self._nav_move(frame, self.homing, tuple(self.home["pos"]), tol, now, 5.0)
@@ -1253,13 +1265,13 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
                 if pause:
                     time.sleep(pause)
         except _PlayerMouse:
-            log.info("Mouse digerakkan pemain -> putar kamera dihentikan, lanjut setelah mouse diam 1 menit")
+            log.info("Mouse digerakkan pemain -> putar kamera batal, lanjut setelah mouse diam 1 menit")
         finally:
             try:
                 self.io.mouse_up(int(x), int(y), "right")
             except Exception as e:
                 log.debug("Lepas klik kanan gagal: %s", e)
-        log.info("Putar kamera acak: tahan klik kanan %.1f dtk, %d gerakan, geser %+d px", dur, legs, int(x - x0))
+        log.info("Putar kamera: klik kanan %.1f dtk, %d gerakan, geser %+d px", dur, legs, int(x - x0))
         # the screen -> map direction learned from walking is wrong after a turn: learn it again
         self.nav_samples = []
         self.blocked_angles = []

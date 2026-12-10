@@ -120,7 +120,7 @@ class TargetingMixin:
         lv, name = self._monster_label(frame, line) if frame is not None else ("", "")
         label = _label(lv, name)
         n, removed = avoid.store.record_kill(line, name=name, level=lv) if line is not None else (0, None)
-        log.info("Berhasil membunuh %s%s. Total kill: %d", label, f" (ke-{n})" if n else "", self.stats["kills"])
+        log.info("Membunuh %s%s. Total %d", label, f" (ke-{n})" if n else "", self.stats["kills"])
         if removed:
             log.info("%s ada di daftar hindari tapi berhasil dibunuh -> anomali, dihapus dari daftar hindari",
                      _label(removed["level"], removed["name"]) if removed["name"] else label)
@@ -137,8 +137,8 @@ class TargetingMixin:
         if kills >= avoid.KILLED_OK:
             lv, name = self._monster_label(frame, line)
             label = _label(lv, name)
-            log.info("Monster macet: %s, tapi sudah %d kali berhasil dibunuh -> anomali (terhalang sesaat?), "
-                     "TIDAK dimasukkan ke daftar hindari", label, kills)
+            log.info("%s macet tapi sudah %d kali terbunuh -> mungkin kehalang sesaat, "
+                     "tidak dihindari", label, kills)
             self._note("ℹ", f"{label} macet sekali, biasanya bisa dibunuh -> tidak dihindari")
             return False
         res = self.avoid_target(frame, "auto")
@@ -146,7 +146,7 @@ class TargetingMixin:
             return False
         e, new = res
         label = _label(e["level"], e["name"])
-        log.info("Monster macet -> %s disimpan di daftar hindari%s (hapus di Pengaturan > Hindari)",
+        log.info("%s macet -> masuk daftar hindari%s (hapus di Pengaturan > Hindari)",
                  label, " (" + e["map"] + ")" if e["map"] else "")
         self._note("⛔", f"Hindari {label}" + (" (disimpan)" if new else ""))
         return True
@@ -161,7 +161,7 @@ class TargetingMixin:
         seen = self.__dict__.setdefault("_avoid_logged", set())
         if e["id"] not in seen:
             seen.add(e["id"])
-            log.info("%s ada di daftar hindari -> tidak diserang, cari monster lain", _label(e["level"], e["name"]))
+            log.info("%s dihindari -> cari monster lain", _label(e["level"], e["name"]))
         tried = self.__dict__.setdefault("_label_tried", set())
         if (not e["map"] or not e["level"] or not e["name"]) and e["id"] not in tried:
             tried.add(e["id"])                  # saved without text (OCR failed then): fill it in now, once
@@ -193,7 +193,7 @@ class TargetingMixin:
                     if not self.has_target(f):
                         break
                 else:
-                    log.info("Tab terus memilih monster yang macet -> lepas & pindah tempat")
+                    log.info("Tab selalu kena monster macet -> lepas & pindah tempat")
                     self.press(self.tcfg.get("clear_target_key") or "esc", "Lepas monster yang macet")
                     self.find_failures = self.tcfg.get("roam_after_failures", 3)
                     return False
@@ -210,7 +210,7 @@ class TargetingMixin:
                     return True
         return False
 
-    def roam(self, frame, reason="Tidak ada monster, jalan-jalan sebentar"):
+    def roam(self, frame, reason="Tidak ada monster -> jalan sebentar"):
         """Walk somewhere nearby. Hunting around the spot: to a random point INSIDE the area (world map),
         never just any direction (that walked the character away step by step). Otherwise one ground click;
         with anti-stuck on, check the screen actually moved; if not (wall, fence, cliff), try another direction."""
@@ -230,7 +230,7 @@ class TargetingMixin:
                     break
             goal = best[1]
             self.doing("cari monster di dalam area berburu")
-            self._start_homing(now, f"{reason} -> geser ke {goal} (masih di dalam area titik {tuple(self.home['pos'])})",
+            self._start_homing(now, f"{reason} -> geser ke {goal} (masih di area titik {tuple(self.home['pos'])})",
                                goal=goal, until=3, roam=True, purpose="Geser tempat cari monster")
             return
         smart = self.tcfg.get("anti_stuck", True)
@@ -241,7 +241,7 @@ class TargetingMixin:
             if moved is not False:
                 return
             self.stats["unstuck"] += 1
-            log.info("Karakter tidak bergerak (terhalang?) -> coba arah lain")
+            log.info("Tidak bergerak (terhalang?) -> coba arah lain")
 
     def _walk(self, frame, ang):
         """Click one step in direction `ang`. Returns (moved, new_frame); moved is None when
