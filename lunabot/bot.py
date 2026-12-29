@@ -34,10 +34,14 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
         self._overlay_hold = None       # frozen (home_px, radius_px, cur, k) so the circle stays still when idle
         self._overlay_k = None          # zone-map scale (px per map unit) for the overlay, fit from pin samples
         self._clear_target_on_start = False   # on start/resume: drop a leftover target once before hunting
+        self._leash_off_until = 0.0     # balik ke titik nyangkut -> lawan monster di sekitar sampai waktu ini
+        self._ua_fail = 0               # Tab gagal berturut-turut saat "diserang" (lihat UA_TAB_TRIES)
+        self._hit_pending = False       # HP turun 1x; "kena pukul" baru dihitung kalau bacaan berikutnya juga turun
+        self._far_logged_at = 0.0
         self._map_tick_at = 0.0
         self._map_diag_at = 0.0
-        self.map_k = 1.0                # world-map pixels per map unit; refined once the arrow is seen moving
-        self.map_k_learned = False      # True once map_k came from a real move (not the 1.0 guess)
+        self.map_k = 1.0                # world-map pixels per map unit (1 px = 1 unit, measured); refined from moves
+        self.map_k_learned = True       # the 1.0 is measured on several maps: no short "bootstrap" clicks needed
         self._map_walk_diag_at = 0.0    # throttle for the kalib-map-walk.png diagnostic
         self.apply_config(cfg)
 
@@ -64,13 +68,24 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
         old_skill_cd = {s["key"]: float(s.get("cooldown", 1.0)) for s in getattr(self, "skills", [])}
         old_buff = dict(zip((b["key"] for b in getattr(self, "buffs", [])), getattr(self, "buff_ready_at", [])))
         old_buff_iv = {b["key"]: float(b.get("interval", 300)) for b in getattr(self, "buffs", [])}
-        self.skills = [s for s in (cfg.get("skills") or []) if s.get("enabled", True) and s.get("key")]
+        # only enabled skills rotate; keep each one's number = its row in the Skill list (1-based), so the
+        # overlay can say "Serang skill [5]" using the row the user sees, not its place among enabled ones
+        self.skills, self.skill_nums = [], []
+        for idx, s in enumerate(cfg.get("skills") or []):
+            if s.get("enabled", True) and s.get("key"):
+                self.skills.append(s)
+                self.skill_nums.append(idx + 1)
         self.skill_ready_at = []        # keep each skill's running cooldown, but re-time it to the (maybe changed)
         for s in self.skills:           # cooldown so lowering the number brings a long cooldown forward at once
             ready = old_skill.get(s["key"], 0.0)
             if ready and s["key"] in old_skill_cd:
                 ready = ready - old_skill_cd[s["key"]] + float(s.get("cooldown", 1.0))
             self.skill_ready_at.append(ready)
+        self._skill_rot = 0             # posisi rotasi skill berjalan (0 = skill ke-1); reset tiap monster baru
+        # pemantau skill TERPISAH (cuma info: catat release & cooldown di overlay sendiri; tak sentuh nyerang)
+        if not hasattr(self, "skill_mon"):
+            self.skill_mon = skill_monitor.SkillMonitor()
+        self.skill_mon.configure(self.skills, self.skill_nums, cal.get("hotbar"))
         self.potion_ready_at = {"hp": 0.0, "mp": 0.0}
         self.buffs = [b for b in (cfg.get("buffs") or []) if b.get("enabled", True) and b.get("key")]
         self.buff_ready_at = []         # 0 -> cast once right after start
@@ -82,6 +97,7 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
         # "already active?" check: at the first cast after Start, skip a buff whose icon is still showing.
         # Each buff's icon is learned once (the picture that appears when it is cast) and kept per character.
         self._buff_done = [False] * len(self.buffs)     # this buff's first-cast decision made this session?
+        self._buff_active_since = [0.0] * len(self.buffs)   # first time its icon was seen still on (0 = not)
         self._buff_tpl = self._load_buff_icons()        # key -> learned icon (grayscale), from disk
         self._buff_diag_at = 0.0
         self.blocked_angles = []
@@ -124,7 +140,8 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
         self.zero_hp_since = None
         self.need_focus = True
         self.target_low = None          # lowest monster HP seen on the current target
-        self.target_progress_at = None  # last time that HP went down
+        self.target_progress_at = None  # last time that HP went down (reset by "keep hitting" too)
+        self.target_hit_at = None       # last time that HP REALLY went down (for the hard give-up, HARD_STUCK)
 
     @property
     def calibrated(self):
@@ -171,16 +188,55 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
 
     def doing(self, text):
         self.activity = text
+        # record each change of what the bot is busy with (numbers stripped: a countdown is not a change)
+        norm = re.sub(r"\d+", "#", text or "")
+        if norm != getattr(self, "_doing_norm", None):
+            self._doing_norm = norm
+            self._record("·", "status: " + (text or "-"))
 
     def _note(self, what, why):
         """Remember a key / click for the chat-like list over the game. The same one again right after
-        (Tab every tick while looking for monsters) only counts up, so it doesn't push everything out."""
+        (Tab every tick while looking for monsters) only counts up, so it doesn't push everything out.
+        Every entry is also written to diagnostik/aktivitas*.log (see _record), to look back at later."""
         why = why or self.activity
         last = self.actions[-1] if self.actions else None
         if last and last[1] == what and last[2] == why:
             self.actions[-1] = (time.time(), what, why, last[3] + 1)
+            self._rec_repeat = (last[3] + 1, time.time())
         else:
             self.actions.append((time.time(), what, why, 1))
+            self._record(what, why)
+        if what == "✖":
+            self._snap_fail(why)
+
+    def _record(self, what, why):
+        """One line in the activity record (diagnostik/aktivitas*.log): [key / mark] what it was for. A line that
+        was repeated (x5 Tab) gets a short "diulang" line when the next different one comes. Never raises."""
+        try:
+            act = diag.activity_logger()
+            rep = getattr(self, "_rec_repeat", None)
+            if rep:
+                act.info("    ↳ diulang x%d (terakhir %s)", rep[0], time.strftime("%H:%M:%S", time.localtime(rep[1])))
+                self._rec_repeat = None
+            act.info("[%s] %s", what, why)
+        except Exception:
+            pass
+
+    def _snap_fail(self, why):
+        """A failure (✖): keep a picture of the game at that moment (diagnostik/aktivitas/), at most one every
+        20 s and the newest 40, so what went wrong can be seen afterwards."""
+        now = time.time()
+        if now < getattr(self, "_snap_at", 0.0) or self.last_frame is None:
+            return
+        self._snap_at = now + 20
+        try:
+            safe = re.sub(r"[^A-Za-z0-9]+", "-", why)[:40].strip("-")
+            diag.save("gagal-%s-%s.png" % (time.strftime("%Y%m%d-%H%M%S"), safe), self.last_frame, sub="aktivitas")
+            old = sorted(diag.dir_for("aktivitas").glob("gagal-*.png"))
+            for f in old[:-40]:
+                f.unlink()
+        except Exception:
+            pass
 
     def press(self, key, why=None):
         if key and self.player_chatting():
@@ -197,6 +253,7 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
 
     def grab(self):
         self.last_frame = self.io.grab()
+        self.last_frame_at = time.time()        # when this picture was taken (cooldown timing uses it)
         self._adapt(self.last_frame)
         if self._relocate:
             self._relocate_bars(self.last_frame)
@@ -213,13 +270,16 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
         old, self._frame_size = self._frame_size or self._cal_size, (w, h)
         if not old or tuple(old) == (w, h):
             return
-        dw = w - old[0]
+        base = (self._cal_size or old)[0]
+        dw2 = (w - base) // 2 - (old[0] - base) // 2      # same rounding as to_cal_space (no 1 px drift)
         tb = self.regions.get("target_bar")
         if tb:
-            self.regions["target_bar"] = [tb[0] + dw // 2] + list(tb[1:])
+            self.regions["target_bar"] = [tb[0] + dw2] + list(tb[1:])
         if self.char:
-            self.char = [self.char[0] + dw // 2, int(self.char[1] * h / old[1])]
+            self.char = [self.char[0] + dw2, int(self.char[1] * h / old[1])]
         self.coord_anchor = None
+        self._coord_last = self._coord_pend = self._coord_cache = None
+        self._reset_map_model("ukuran layar game berubah")
         log.info("Ukuran layar game %dx%d -> %dx%d: posisi bar HP monster & karakter disesuaikan.",
                  old[0], old[1], w, h)
 
@@ -413,6 +473,7 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
         (region, colors) or None. Does not press anything; the caller selects a target first."""
         h, w = frame.shape[:2]
         bars = vision.find_bars(frame, self.TARGET_RED, (w // 3, 0, w // 3, min(220, h)))
+        bars = [b for b in bars if 6 <= b[3] <= self.TBAR_MAX_H and b[2] <= self.TBAR_MAX_W]
         if not bars:
             return None
         reg = inset(bars[0])
@@ -421,6 +482,89 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
         except ValueError:
             cols = self.TARGET_RED
         return reg, cols
+
+    def _target_bar_left(self, frame):
+        """(x, y, w, h) of the monster's red HP bar as it shows now (any HP: its LEFT edge is where the bar
+        starts), found near the calibrated bar's row in the top-centre of the screen; None when not seen.
+        The digits over the bar are bridged so they don't cut it in pieces."""
+        reg = self.regions.get("target_bar")
+        H, W = frame.shape[:2]
+        y0 = max(0, (reg[1] - 25) if reg else 0)
+        y1 = min(H, (reg[1] + reg[3] + 25) if reg else min(220, H))
+        x0, x1 = W // 4, W * 3 // 4
+        cols = self.colors.get("target_bar") or self.TARGET_RED
+        mask = vision.color_mask(frame[y0:y1, x0:x1], cols)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 11), np.uint8))
+        best = None
+        for c in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+            x, y, w, h = cv2.boundingRect(c)
+            # the monster HP bar is a thin strip (~8-12 px high, ~170 px long when full). Bigger blobs are red
+            # things merged together (seen: 280x17 -> box saved wide and too low), tiny ones damage numbers
+            if not (6 <= h <= self.TBAR_MAX_H and 12 <= w <= self.TBAR_MAX_W and w >= 3 * h):
+                continue
+            if reg and abs((y0 + y) - reg[1]) > 12:
+                continue
+            if best is None or w * h > best[2] * best[3]:
+                best = (x0 + x, y0 + y, w, h)
+        return best
+
+    def _check_target_bar(self, frame, now, force=False):
+        """The calibrated monster-HP-bar box must start where the bar really starts. A box shifted to the right
+        (seen: x 686 while the bar starts at 579) reads a full bar as 37 % and NO bar once the monster is below
+        that -> "dead", the bot Tab-ed to another monster while this one still lived. Checked every few
+        seconds while a target is shown (and right after a Tab that showed nothing); twice the same shift ->
+        the box is moved, saved to the calibration and reported."""
+        reg = self.regions.get("target_bar")
+        if not reg or (not force and now < getattr(self, "_tbar_check_at", 0.0)):
+            return False
+        self._tbar_check_at = now + 3.0
+        bar = self._target_bar_left(frame)
+        if not bar:
+            return False
+        x, y, w, h = bar
+        if abs(x - reg[0]) <= 4 and x + w <= reg[0] + reg[2] + 6:
+            self._tbar_shift = []
+            return False
+        # the same left edge must be seen several checks in a row (a passing red thing -- damage numbers,
+        # another bar -- moves or goes away); seen before: the box jumped to x 835 / 413 / 387 and back
+        seen = [s for s in (getattr(self, "_tbar_shift", None) or []) if abs(s[0] - x) <= 3 and abs(s[1] - y) <= 3]
+        seen.append((x, y, w, h))
+        self._tbar_shift = seen
+        if len(seen) < self.TBAR_CONFIRM:
+            return False
+        # keep the box's own length unless a (nearly) full bar is seen now: a damaged monster shows a short bar
+        full_w = max(s[2] for s in seen)
+        new_w = full_w - 2 if full_w >= 0.9 * reg[2] else int(reg[2])
+        new_h = max(4, min(int(h) - 2, self.TBAR_MAX_H - 2))
+        new = [int(x) + 1, int(y) + 1, int(new_w), new_h]
+        log.warning("Letak bar HP monster melenceng (%s, bar sebenarnya mulai x=%d) -> diperbaiki jadi %s untuk "
+                    "sesi ini (tidak disimpan ke kalibrasi bersama; klik Kalibrasi di dekat monster supaya permanen).",
+                    reg, x, new)
+        self._note("✔", "Letak bar HP monster diperbaiki otomatis (sesi ini)")
+        self.regions["target_bar"] = new
+        self._tbar_shift = []
+        # NOT saved: a wrong fix written to the shared calibration.yaml spread to every window (each with its
+        # own game size), which then "fixed" it back -> the box drifted further on every start
+        return True
+
+    TBAR_MAX_H = 16         # monster HP bar: thin strip
+    TBAR_MAX_W = 220        # ~170 px long when full
+    TBAR_CONFIRM = 3        # checks in a row (3 s apart) with the same left edge before the box is moved
+
+    def to_cal_space(self, reg):
+        """A centred region (monster HP bar) in this frame's pixels -> the calibration's screen size, undoing
+        _adapt. Saved calibrations must use that size: they are shared by windows of different game sizes."""
+        cs, fs = self._cal_size, self._frame_size
+        if not reg or not cs or not fs or tuple(cs) == tuple(fs):
+            return list(reg) if reg else reg
+        return [int(reg[0]) - (fs[0] - cs[0]) // 2] + list(reg[1:])
+
+    def to_cal_point(self, pt):
+        """The character point in this frame's pixels -> the calibration's screen size (undoing _adapt)."""
+        cs, fs = self._cal_size, self._frame_size
+        if not pt or not cs or not fs or tuple(cs) == tuple(fs):
+            return list(pt) if pt else pt
+        return [int(pt[0]) - (fs[0] - cs[0]) // 2, int(round(pt[1] * cs[1] / fs[1]))]
 
     def _learn_target_bar(self, frame) -> bool:
         """Learn where the monster HP bar is from a just-selected target, so calibration need not be done
@@ -480,11 +624,14 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
         if kind == "mp" and value > 0.05 and getattr(self, "_skill_at", 0.0) >= chk[1] - 0.5:
             return                      # a skill spent MP meanwhile: it can hide the potion (MP still left)
         if value > chk[0] + 0.02:
+            log.info("✔ Potion %s berhasil: %.0f%% -> %.0f%%", kind.upper(), chk[0] * 100, value * 100)
             if self.pot_empty[kind]:
                 log.info("Potion %s ada lagi.", kind.upper())
             self.pot_miss[kind], self.pot_empty[kind] = 0, False
             return
         self.pot_miss[kind] += 1
+        log.info("✖ Potion %s tidak terasa: bar tetap %.0f%% (%dx berturut-turut; habis? / cooldown?)",
+                 kind.upper(), value * 100, self.pot_miss[kind])
         if self.pot_miss[kind] >= self.rcfg["potion_fail_count"] and not self.pot_empty[kind]:
             self.pot_empty[kind] = True
             self.pot_recheck_at[kind] = now + self.rcfg["potion_recheck"]
@@ -504,6 +651,9 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
 
     # ---------- "is this buff still active?" (learn each buff's icon once, skip re-casting it when present) ----------
     BUFF_MATCH_THRESH = 0.72        # template score to call a learned icon "present" in the buff bar
+    BUFF_MIN_STD = 30               # a real icon has contrast; less = grabbed while fading in
+    BUFF_MIN_SHARP = 4500           # Laplacian variance; less = blurry (mid fade-in)
+    BUFF_DUP_SIM = 0.85             # this similar to another buff's icon = the wrong icon was grabbed
     BUFF_DIFF_THRESH = 22           # per-pixel change (0-255) for the before/after diff that finds a new icon
 
     @staticmethod
@@ -528,15 +678,55 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
             p = d / (self._buff_key_file(b["key"]) + ".png")
             if p.exists():
                 im = cv2.imread(str(p))
-                if im is not None:
-                    tpl[b["key"]] = cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)
+                if im is None:
+                    continue
+                g = cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)
+                bad = self._buff_icon_bad(g, tpl)
+                if bad:                     # captured mid fade-in / same picture as another buff -> learn again
+                    log.info("Ikon buff [%s] yang tersimpan %s -> dibuang, dipelajari ulang saat buff dipasang",
+                             b["key"], bad)
+                    try:
+                        p.unlink()
+                    except Exception:
+                        pass
+                    continue
+                tpl[b["key"]] = g
         return tpl
+
+    @classmethod
+    def _buff_icon_bad(cls, g, others):
+        """Why a learned icon picture is unusable, or "" if it is fine: too flat / blurry (grabbed while the
+        icon was still fading in) or (almost) the same picture as another buff's icon."""
+        if g is None or g.size == 0:
+            return "kosong"
+        std = float(g.std())
+        sharp = float(cv2.Laplacian(g, cv2.CV_64F).var())
+        if std < cls.BUFF_MIN_STD or sharp < cls.BUFF_MIN_SHARP:
+            return "buram (tertangkap saat ikon baru muncul)"
+        for k, o in (others or {}).items():
+            if o is None or o.shape != g.shape:
+                continue
+            if float(cv2.matchTemplate(g, o, cv2.TM_CCOEFF_NORMED).max()) >= cls.BUFF_DUP_SIM:
+                return "sama dengan ikon buff [%s]" % k
+        return ""
 
     def _buff_bar(self, frame):
         """(x, y, w, h) of the buff-icon grid and one icon's size, from the HP bar: the grid sits just
         right of and a little above the HP/MP bars (8 icons per row, up to 4 rows). None if no HP bar yet."""
+        if frame is None:
+            return None
+        ov = self.regions.get("buff_bar")           # override kalibrasi manual (inspektur): pakai langsung kalau ada
+        if ov and len(ov) >= 4:
+            bx, by, bw, bh = (int(round(v)) for v in ov[:4])
+            cell = bw / 8.4
+            H, W = frame.shape[:2]
+            bx = max(0, bx); by = max(0, by)
+            bw = min(bw, W - bx); bh = min(bh, H - by)
+            if bw < cell or bh < cell:
+                return None
+            return (bx, by, bw, bh), cell
         hp = self.regions.get("hp_bar")
-        if not hp or frame is None:
+        if not hp:
             return None
         x, y, w, h = hp
         cell = w / 6.0                              # one icon ~ 1/6 of the HP-bar width (measured on a real frame)
@@ -565,17 +755,49 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
         g = cv2.cvtColor(reg, cv2.COLOR_BGR2GRAY)
         if g.shape[0] < tpl.shape[0] or g.shape[1] < tpl.shape[1]:
             return False
-        res = cv2.matchTemplate(g, tpl, cv2.TM_CCOEFF_NORMED)
-        return float(res.max()) >= self.BUFF_MATCH_THRESH
+        best = float(cv2.matchTemplate(g, tpl, cv2.TM_CCOEFF_NORMED).max())
+        if best < self.BUFF_MATCH_THRESH:   # top row of the grid may be cut by the screen edge
+            part = tpl[int(tpl.shape[0] * 0.3):]
+            if part.shape[0] >= 8:
+                best = max(best, float(cv2.matchTemplate(g, part, cv2.TM_CCOEFF_NORMED).max()))
+        return best >= self.BUFF_MATCH_THRESH
 
     def _learn_buff_icon(self, key, before, bar):
         """A buff was just cast: the icon that appeared is the change between the before/after buff-bar crops.
         Crop a cell-sized picture of it and keep it (in memory + on disk) as this buff's icon."""
         if before is None or bar is None or key in self._buff_tpl:
-            return
+            return False
+        why = "ikon baru tidak terlihat"
+        for attempt in range(3):            # the icon fades in: if the grab is still blurry, look again a bit later
+            if attempt:
+                self._sleep(0.6)
+            icon = self._grab_new_buff_icon(before, bar)
+            if icon is None:
+                continue
+            g = cv2.cvtColor(icon, cv2.COLOR_BGR2GRAY)
+            others = {k: v for k, v in self._buff_tpl.items() if k != key}
+            why = self._buff_icon_bad(g, others)
+            if not why:
+                break
+        else:
+            log.info("Buff [%s]: ikonnya belum bisa dipelajari (%s) -> dicoba lagi saat dipasang berikutnya", key, why)
+            return False
+        self._buff_tpl[key] = g
+        d2 = self._buff_dir()
+        if d2:
+            try:
+                d2.mkdir(parents=True, exist_ok=True)
+                cv2.imwrite(str(d2 / (self._buff_key_file(key) + ".png")), icon)
+            except Exception:
+                pass
+        log.info("✔ Buff [%s] dipasang, ikonnya dipelajari", key)
+        return True
+
+    def _grab_new_buff_icon(self, before, bar):
+        """The cell-sized picture of the icon that appeared since `before` (BGR), or None."""
         after, _ = self._buff_region(self.grab())
         if after is None or after.shape != before.shape:
-            return
+            return None
         c = int(round(bar[1]))
         d = cv2.GaussianBlur(cv2.cvtColor(cv2.absdiff(before, after), cv2.COLOR_BGR2GRAY), (5, 5), 0)
         _, th = cv2.threshold(d, self.BUFF_DIFF_THRESH, 255, cv2.THRESH_BINARY)
@@ -591,20 +813,11 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
             if best is None or s > best[0]:
                 best = (s, x + ww // 2, y + hh // 2)
         if best is None:
-            return
+            return None
         cx, cy = best[1], best[2]
         x0 = max(0, min(after.shape[1] - c, cx - c // 2))
         y0 = max(0, min(after.shape[0] - c, cy - c // 2))
-        icon = after[y0:y0 + c, x0:x0 + c].copy()
-        self._buff_tpl[key] = cv2.cvtColor(icon, cv2.COLOR_BGR2GRAY)
-        d2 = self._buff_dir()
-        if d2:
-            try:
-                d2.mkdir(parents=True, exist_ok=True)
-                cv2.imwrite(str(d2 / (self._buff_key_file(key) + ".png")), icon)
-            except Exception:
-                pass
-        log.info("Belajar ikon buff [%s]", key)
+        return after[y0:y0 + c, x0:x0 + c].copy()
 
     def _save_buff_diag(self, frame, bar):
         """Diagnostic: the whole frame with the buff-bar box drawn on it (throttled), so the region can be
@@ -631,6 +844,7 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
         default_target = str(bo.get("pre_key", "F1") or "F1").strip()    # kompat lama
         pre_delay = float(bo.get("pre_delay", 0.1))
         check_active = bool(bo.get("check_active", True))
+        self._verify_buffs(now)
         if fighting:                    # buffs only before a fight / after a kill, never in the middle of one
             if any(now >= t for t in self.buff_ready_at) and not getattr(self, "_buff_wait_logged", False):
                 self._buff_wait_logged = True
@@ -647,10 +861,24 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
                     bar = self._buff_bar(fr)
                     if bar:
                         self._save_buff_diag(fr, bar)
-                    if self._buff_is_active(fr, self._buff_tpl[b["key"]]):
-                        self.buff_ready_at[i] = now + float(b.get("interval", 300))
-                        log.info("Buff [%s] masih aktif -> tidak dipasang ulang", b["key"])
-                        return True
+                    # Still showing -> don't recast, but we do NOT know how much of it is left (it may run out in a
+                    # few seconds) -> look again soon instead of waiting a whole interval (which left the
+                    # character without the buff for up to one interval after a restart). Safety cap: a buff
+                    # can't stay on longer than one interval past the first sighting -> then cast anyway
+                    # (guards against an icon that is mistaken for another one forever).
+                    since = self._buff_active_since[i] or now
+                    iv_full = float(b.get("interval", 300))
+                    if now - since < iv_full and self._buff_is_active(fr, self._buff_tpl[b["key"]]):
+                        if not self._buff_active_since[i]:
+                            log.info("Buff [%s] masih aktif -> tidak dipasang ulang; dicek lagi tiap %.0f dtk "
+                                     "sampai ikonnya hilang", b["key"], BUFF_RECHECK)
+                        self._buff_active_since[i] = since
+                        self.buff_ready_at[i] = now + BUFF_RECHECK
+                        self._buff_done[i] = False          # next look is again an "is it still active?" check
+                        continue                            # nothing pressed -> other buffs / the hunt go on
+                    if self._buff_active_since[i]:
+                        log.info("Ikon buff [%s] sudah hilang -> dipasang sekarang", b["key"])
+                    self._buff_active_since[i] = 0.0
                 # target buff: F1 = diri sendiri, F2..F7 = anggota party ke-1..6 (pilih dulu sebelum buff)
                 target_key = str(b.get("target", default_target) or default_target).strip()
                 use_pre = bool(b.get("target_on", b.get("pre", True))) and bool(target_key)
@@ -672,17 +900,104 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
                          f"{iv / 60:.0f} menit" if iv >= 60 else f"{iv:.0f} dtk")
                 self.press(b["key"], "Buff")
                 self._skill_at = time.time()
+                if b["key"] in self._buff_tpl and not learn:     # icon known: check it appeared (result)
+                    self.__dict__.setdefault("_buff_verify", []).append((b["key"], time.time()))
                 self.buff_ready_at[i] = now + float(b.get("interval", 300))
                 self.stats["buffs"] += 1
                 if learn:               # first cast of a new buff: let its icon appear, then learn it
                     self._sleep(BUFF_LEARN_SETTLE)
-                    self._learn_buff_icon(b["key"], before, bar_geom)
+                    if not self._learn_buff_icon(b["key"], before, bar_geom):
+                        self._buff_done[i] = False      # not learned -> try again at its next cast
                 if use_pre:             # the self-select is dropped right after (no extra wait: the buff fires on
                     self.reset_fight()  # the keypress; which monster comes next is up to the hunting rules)
                     if self.has_target(self.grab()):
                         self.press(self.tcfg.get("clear_target_key") or "esc", "Lepas pilihan diri sendiri")
                 self._action_done()     # only ONE "Jeda antar skill/buff" gap between buffs, not two
                 return True             # one buff per tick, so potions are still checked in between
+        return False
+
+    def _verify_buffs(self, now):
+        """Report each buff cast: did its (learned) icon show up in the buff bar within a few seconds?"""
+        pend = getattr(self, "_buff_verify", None)
+        if not pend or self.last_frame is None:
+            return
+        keep = []
+        for key, t in pend:
+            if now - t < 1.2:
+                keep.append((key, t))
+                continue
+            tpl = self._buff_tpl.get(key)
+            if tpl is None:
+                continue                      # icon dropped meanwhile (being relearned)
+            miss = self.__dict__.setdefault("_buff_miss", {})
+            if self._buff_is_active(self.last_frame, tpl):
+                log.info("✔ Buff [%s] berhasil (ikon muncul)", key)
+                miss.pop(key, None)
+            elif now - t < 6.0:
+                keep.append((key, t))         # not yet: look again on the next ticks
+            else:
+                miss[key] = miss.get(key, 0) + 1
+                if miss[key] == 1:            # most likely the learned picture is wrong, not the buff
+                    log.info("Buff [%s]: ikon yang dipelajari tidak ditemukan di bar buff -> ikon dipelajari ulang "
+                             "saat buff ini dipasang berikutnya", key)
+                    self._forget_buff_icon(key)
+                else:
+                    log.warning("✖ Buff [%s] gagal? ikonnya tidak muncul (MP kurang / tombol salah / sedang cast)",
+                                key)
+                    self._note("✖", "Buff [%s] tidak terpasang?" % key)
+        self._buff_verify = keep
+
+    def _forget_buff_icon(self, key):
+        """Drop a (wrong) learned icon: the next cast of this buff learns it again."""
+        self._buff_tpl.pop(key, None)
+        d = self._buff_dir()
+        if d:
+            try:
+                (d / (self._buff_key_file(key) + ".png")).unlink()
+            except Exception:
+                pass
+        for i, b in enumerate(self.buffs):
+            if b["key"] == key:
+                self._buff_done[i] = False
+
+    def _still_alive(self, last_hp):
+        """The monster's HP bar went away while it still had some HP (last_hp): dead, or only gone for a moment?
+        Looks twice more; still gone -> Tab once: the SAME monster (same name, about the same HP) comes back =
+        alive, keep fighting it. Otherwise it died (a monster Tab picked meanwhile stays selected for the next
+        fight, except outside the hunting area: there it is let go, the walk back comes first)."""
+        line0 = getattr(self, "_fight_line", None)
+        g0 = avoid.grey(line0) if line0 is not None else None
+
+        def same(f):
+            if not self.has_target(f):
+                return False
+            if g0 is not None and not avoid.same_name(g0, avoid.grey(self._target_line(f))):
+                return False
+            return abs(self.target_hp(f) - last_hp) <= 0.12
+        for _ in range(2):                          # the bar blinked (hit animation / knock-back)?
+            time.sleep(0.15)
+            f = self.grab()
+            if not self.has_target(f) and self._check_target_bar(f, time.time(), force=True):
+                f = self.grab()                     # the box was off: the bar is still there -> alive
+                if self.has_target(f):
+                    log.info("Bar HP monster masih ada (kotak bar dibetulkan) -> belum mati, serang terus")
+                    return True
+            if same(f):
+                log.info("Bar HP monster hilang sesaat (HP %d%%) -> belum mati, serang terus", round(last_hp * 100))
+                return True
+        if not self.tcfg.get("target_key"):
+            return False
+        self.press(self.tcfg["target_key"], "Cek: monster tadi (HP %d%%) masih hidup?" % round(last_hp * 100))
+        time.sleep(0.25)
+        f = self.grab()
+        if same(f):
+            log.info("Monster tadi masih hidup (HP %d%%) -> dipilih lagi, serang terus", round(last_hp * 100))
+            self._note("✔", "Monster belum mati (HP %d%%) -> lanjut serang" % round(last_hp * 100))
+            return True
+        if self.has_target(f) and self._anchored(time.time()):
+            d = self._home_dist(f)
+            if d is not None and d > self.acfg["radius"]:
+                self.press(self.tcfg.get("clear_target_key") or "esc", "Lepas: di luar area, balik ke titik dulu")
         return False
 
     def _engage(self):
@@ -697,66 +1012,35 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
         self.stats["target"] = True
         if not self.was_targeting:
             self._fight_line, self._fight_frame = self._target_line(f), f
+            self._skill_rot = 0             # monster baru -> rotasi skill mulai lagi dari skill 1
         self.was_targeting = True
         self._last_thp = self.target_hp(f)
         self.use_skill()
 
     def use_skill(self):
-        """Pick the first READY skill from the top of the list (priority) whose condition matches now:
-        - 'any'    : fire whenever ready (default, = old behaviour).
-        - 'multi'  : only when there are at least 'mobs' monsters near the character (AoE skills).
-        - 'single' : only when there are fewer than 'mobs' monsters near (keep single-target skills for 1 mob).
-        The monster count comes from the colour detection (targeting > monster_colors). When it can't be read
-        (colours not set / off), the condition is IGNORED and the skill fires like 'any' — so a conditional
-        rule never deadlocks an untuned setup; tuning the monster colours is what makes it kick in."""
+        """Skills are cast in turn: skill 1, 2, 3 ... up to the last, then back to skill 1, over and over on
+        the SAME monster until it dies (the rotation restarts at skill 1 for every new monster, see _engage /
+        the hunting loop). A skill still on cooldown when its turn comes is skipped so the rotation never
+        stalls; with one skill it just repeats. The overlay shows which skill in the line was pressed."""
         now = time.time()
-        count, counted = None, False      # monster count worked out lazily, once, only if a rule needs it
-        for i, s in enumerate(self.skills):
-            if now < self.skill_ready_at[i]:
-                continue
-            when = str(s.get("when", "any")).lower()
-            why = "Serang monster (skill)"
-            if when in ("multi", "single"):
-                if not counted:
-                    count, counted = self._nearby_monster_count(), True
-                if count is not None:
-                    need = max(1, int(s.get("mobs", 2) or 2))
-                    if when == "multi" and count < need:
-                        continue
-                    if when == "single" and count >= need:
-                        continue
-                    why = ("Serang AoE (%d monster)" % count) if when == "multi" else \
-                          ("Serang fokus (%d monster)" % count)
-            self._wait_action_gap()
-            self.press(s["key"], why)
-            self._skill_at = time.time()
-            self.skill_ready_at[i] = time.time() + float(s.get("cooldown", 1.0))
-            self._action_done()            # next key waits only the "Jeda antar skill/buff" gap
+        n = len(self.skills)
+        if not n:
+            self._sleep(0.2)
             return
+        start = getattr(self, "_skill_rot", 0) % n
+        for off in range(n):                # scan forward from the current spot, wrapping round, for a ready one
+            i = (start + off) % n
+            if now >= self.skill_ready_at[i]:
+                s = self.skills[i]
+                self._wait_action_gap()
+                self.press(s["key"], "Serang skill [%d]" % self.skill_nums[i])
+                self.skill_mon.note_press(self.skill_nums[i], time.time())    # exact start of its cooldown
+                self._skill_at = time.time()
+                self.skill_ready_at[i] = time.time() + float(s.get("cooldown", 1.0))
+                self._skill_rot = i + 1     # next attack continues from the next skill in line (wraps to 1)
+                self._action_done()         # next key waits only the "Jeda antar skill/buff" gap
+                return
         self._sleep(0.2)
-
-    def _nearby_monster_count(self):
-        """How many monster-coloured blobs sit near the character right now, or None when it can't be told
-        (targeting > monster_colors not configured). Cached per frame object, so several skill ticks on the
-        same picture don't re-scan it."""
-        f = self.last_frame
-        colors = self.tcfg.get("monster_colors")
-        if f is None or not colors:
-            return None
-        cache = getattr(self, "_mobcount_cache", None)
-        if cache and cache[0] is f:
-            return cache[1]
-        n = None
-        try:
-            cx, cy = self.char_pos(f)
-            hits = vision.find_color_blobs(f, colors, exclude_regions=self.tcfg.get("exclude_regions") or [],
-                                           **self.tcfg.get("monster_blob", {}))
-            r = float(self.tcfg.get("aoe_radius") or self.tcfg.get("roam_radius") or 250)
-            n = sum(1 for x, y, _ in hits if math.hypot(x - cx, y - cy) <= r)
-        except Exception:
-            n = None
-        self._mobcount_cache = (f, n)
-        return n
 
     def release_stuck_keys(self, force=False):
         """The bot's own keys are pressed and let go at once, so a key the game still thinks is held is a
@@ -795,6 +1079,17 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
         check = getattr(self.io, "typing_active", None)
         if not check or getattr(getattr(self, "captcha", None), "open", False):
             return False
+        # the input clock below counts ALL Windows input (typing in another program too): only count it when
+        # Windows sends the keyboard to the game itself, else a text box left open in the game + the player
+        # using the PC for something else parked the bot in this wait forever
+        hwnd = getattr(self.io, "hwnd", None)
+        if hwnd:
+            try:
+                from .embed import has_focus
+                if not has_focus(hwnd):
+                    return False
+            except Exception:
+                pass
         try:
             from .idle_watch import seconds_since_input
             if seconds_since_input() > CHAT_IDLE:
@@ -873,27 +1168,53 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
 
     # ---------- one tick ----------
     def step(self) -> bool:
-        """Run one iteration. Returns False when the bot must stop (e.g. character died)."""
+        """Run one iteration. Returns False when the bot must stop (e.g. character died). A slow iteration while
+        walking (the bot can't notice "arrived" in between) is written to the activity record."""
+        t0 = time.time()
+        walking = bool(self.homing)
+        self._tp, self._tp_at = {}, t0
+        ok = self._step()
+        dt = time.time() - t0
+        if walking and dt > 1.5:
+            self._prof("sisa")
+            top = sorted(self._tp.items(), key=lambda kv: -kv[1])[:4]
+            self._record("⏱", "tick lambat saat jalan: %.1f dtk (status: %s) -> %s" % (
+                dt, self.activity or "-", ", ".join("%s %.1f" % kv for kv in top if kv[1] >= 0.1)))
+        return ok
+
+    def _prof(self, name):
+        """Time since the previous mark goes to section `name` (only to tell which part of a slow tick was slow)."""
+        now = time.time()
+        tp = getattr(self, "_tp", None)
+        if tp is not None:
+            tp[name] = tp.get(name, 0.0) + now - getattr(self, "_tp_at", now)
+        self._tp_at = now
+
+    def _step(self) -> bool:
         if not self.io.is_ready():
             self.need_focus = True
             time.sleep(0.3)
             return True
         frame = self.grab()
+        self._prof("ambil layar")
         if self.captcha.check(frame):           # "Verify Captcha" window open: answer it FIRST, before the
             return True                         # chat check -- the captcha input box also grabs the game's
             #                                     keyboard (typing_active), which must never be taken for the
             #                                     player chatting (that would park the bot in a 20 s wait and
             #                                     leave the captcha unanswered). Running it first also keeps
             #                                     captcha.open fresh for player_chatting() below.
+        self._prof("captcha")
         if self._chat_hold():
             return True
         self._keyboard_guard()
+        self._prof("cek chat/keyboard")
         if self.need_focus and self.focus_pt:
             self.click(*self.focus_pt, why="Fokus ke layar game")
             time.sleep(0.2)
         self.need_focus = False
 
         frame = self.grab()
+        self._prof("ambil layar")
         if self.captcha.check(frame):           # look again: the window may have opened during the steps above
             return True
         # Start / resume: a target bar left selected from before (stale, or the one fought before the pause) would
@@ -913,11 +1234,16 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
         hp, mp = self.read_bars(frame)
         self.stats.update(hp=hp, mp=mp)
         self.read_exp(frame)
+        self._prof("captcha")
         self.read_vitals_text(frame)        # exact HP/MP numbers + EXP % from the HUD text (OCR, throttled)
+        self._prof("baca HP/MP/EXP")
         now = time.time()
+        self.skill_mon.observe(frame, getattr(self, "last_frame_at", None) or now)      # pemantau TERPISAH: cuma catat release/cooldown skill (info)
         self._detect_hit(hp, now)
+        self._prof("pantau skill")
         if self.acfg.get("enabled", True):
             self._track(frame, now)
+        self._prof("lacak posisi")
         if self.death:
             return self._death_step(frame, hp, now)
         if self._dead(hp):
@@ -936,24 +1262,40 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
             return True
         if self._camera_step(frame, now):
             return True
+        self._prof("potion/jeda/kamera")
         walking = bool(self.homing) or bool(self.brk and self.brk.get("phase") == "home")
         if self.buffs and not walking and self.handle_buffs(fighting=self.has_target(frame)):
             return True
 
+        if self.has_target(frame) and self._check_target_bar(frame, time.time()):
+            frame = self.grab()                     # box moved: read the monster's HP again with the right box
         if self.has_target(frame):
             self.stats["target"] = True
             now = time.time()
             self._target_seen_at = now
             if self.homing:
                 # returning to spot (leash=True) + target just appeared (not yet attacked) + not being attacked
-                # → ESC to release, keep walking back; don't interrupt the return for a bystander monster
-                if not self.was_targeting and self.homing.get("leash") and not self._under_attack(now):
+                # → ESC to release, keep walking back; don't interrupt the return for a bystander monster.
+                # BUT when the return is stuck (can't get closer: map scale unlearnable / path blocked) releasing
+                # every monster forever is the "ga mau cari monster lagi" loop the user sees -> fight them instead.
+                stuck = self._return_stuck(now) or now < self._leash_off_until
+                if (not self.was_targeting and self.homing.get("leash") and not self._under_attack(now)
+                        and not stuck):
                     log.info("Monster lain muncul saat balik (bukan penyerang) -> ESC, lanjut balik")
                     self.press(self.tcfg.get("clear_target_key") or "esc", "Lepas monster, lanjut balik ke titik")
                     self._sleep(0.2)
                     return True
-                log.info("Monster dilawan saat jalan -> bunuh dulu, lanjut setelahnya")
-                self.homing = None
+                if stuck:
+                    # clear the monsters around for a short while before trying to return again (avoids re-waiting
+                    # the whole stuck timeout after every kill when truly surrounded)
+                    self._leash_off_until = now + 20
+                    log.info("Balik ke titik nyangkut -> lawan monster di sini dulu (jangan ESC terus)")
+                    self._walk_done("stop", "nyangkut, lawan monster di sekitar dulu")
+                elif self.homing.get("roam"):
+                    self._walk_done("ok", "ketemu monster di jalan")
+                else:
+                    log.info("Monster dilawan saat jalan -> bunuh dulu, lanjut setelahnya")
+                    self._walk_done("stop", "monster dilawan dulu")
             if now >= getattr(self, "_avoid_check_at", 0.0):
                 # a monster on the avoid list is never fought, also when it got targeted another way than the
                 # bot's Tab (clicked by the player, added with "+ Tambah" while fighting it, picked by the game)
@@ -961,7 +1303,7 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
                 if self._is_bad_target(frame):
                     log.info("Target ada di daftar hindari -> lepas, cari lain")
                     self.press(self.tcfg.get("clear_target_key") or "esc", "Lepas monster yang dihindari")
-                    self.target_since = self.target_low = self.target_progress_at = None
+                    self.target_since = self.target_low = self.target_progress_at = self.target_hit_at = None
                     self.was_targeting = False
                     self._fight_line = self._fight_frame = None
                     self._last_thp = 0.0
@@ -978,21 +1320,30 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
                                "Cek baris skill di game (halaman hotbar?) & tombol di tab Skill")
                         log.warning(msg)
                         self._note("⚠", "Skill tidak kena! Cek baris skill (halaman 1?) / tombolnya")
-                if not self._remember_bad_target(frame, mp):
+                # hard limit: no damage at all for HARD_STUCK s -> let go whatever the reason (not avoided because
+                # it was killed before, or MP empty): it used to be hit forever behind a wall = "bot diam"
+                hard = self.target_hit_at is not None and now - self.target_hit_at > HARD_STUCK
+                if not hard and not self._remember_bad_target(frame, mp):
                     # not on the avoid list: a target is only let go when it is avoided (or for a buff) -> keep
                     # hitting it, check again after the same time
                     log.info("%s -> tidak dihindari, serang terus sampai mati", reason.split(" -> ")[0])
                     self.target_progress_at = now
                     self.use_skill()
                     return True
-                self.press(self.tcfg.get("clear_target_key") or "esc", "Lepas monster yang dihindari")
-                self.target_since = self.target_low = self.target_progress_at = None
+                if hard:
+                    log.warning("HP monster tidak turun %.0f dtk -> lepas paksa & pindah tempat",
+                                now - self.target_hit_at)
+                    self._note("⚠", "Monster tak bisa dipukul %.0f dtk -> lepas & pindah" % (now - self.target_hit_at))
+                self.press(self.tcfg.get("clear_target_key") or "esc",
+                           "Lepas monster macet" if hard else "Lepas monster yang dihindari")
+                self.target_since = self.target_low = self.target_progress_at = self.target_hit_at = None
                 self.was_targeting = False
                 self.stats["unstuck"] += 1
                 self.roam(frame, reason)
                 return True
             if not self.was_targeting:
                 self._fight_line, self._fight_frame = self._target_line(frame), frame
+                self._skill_rot = 0         # monster baru -> rotasi skill mulai lagi dari skill 1
             self.was_targeting = True
             self._last_thp = self.target_hp(frame)
             self.use_skill()
@@ -1008,6 +1359,13 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
                 log.info("Target lepas (HP masih %d%%, belum mati) -> tak dihitung kill, "
                          "cari lagi", round(last_hp * 100))
                 self._lost_at = now
+            elif self.was_targeting and last_hp > KILL_SURE_HP and self._still_alive(last_hp):
+                # the bar went away with HP left (the monster was knocked back / the bar blinked): it is NOT dead
+                # -> keep hitting it instead of counting a kill and Tab-ing to a new monster
+                self._last_thp = self.target_hp(self.last_frame)
+                self.target_since = self.target_since or now
+                self.use_skill()
+                return True
             elif self.was_targeting:
                 self.stats["kills"] += 1
                 try:
@@ -1018,7 +1376,7 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
                 self.was_targeting = False
                 self._after_kill = True
             self._last_thp = 0.0
-            self.target_since = self.target_low = self.target_progress_at = None
+            self.target_since = self.target_low = self.target_progress_at = self.target_hit_at = None
             # Hunting tied to the spot where the bot was started, in this order:
             #  1. something is hitting the character -> fight it (Tab picks the nearest = usually the attacker)
             #  2. a monster was lost with HP left a moment ago -> Tab to find it again
@@ -1031,18 +1389,34 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
             after_kill = self._after_kill
             self.doing("Cari monster")
             tick = self.cfg["timing"].get("tick", 0.15)
-            if self._under_attack(now):
+            # far outside the area (2x the radius): attackers / a lost monster are not chased any more, the walk
+            # back goes on (attackers follow and are fought at the spot). Fighting every attacker on the way
+            # was a chain of Tab-nearest fights that drifted the character farther and farther away.
+            d_far = self._home_dist(frame) if self._anchored(now) else None
+            too_far = d_far is not None and d_far > self.acfg["radius"] * FAR_LEASH
+            outside_now = d_far is not None and d_far > self.acfg["radius"]
+            if too_far and self._under_attack(now) and now - self._far_logged_at > 15:
+                self._far_logged_at = now
+                log.info("Diserang tapi sudah jauh dari titik (jarak %.0f) -> terus balik, tidak dikejar", d_far)
+            if not self._under_attack(now):
+                self._ua_fail = 0
+            if self._under_attack(now) and not too_far and self._ua_fail < UA_TAB_TRIES:
                 if self.homing:
                     log.info("Diserang saat jalan -> lawan penyerang dulu")
-                    self.homing = None
+                    self._walk_done("stop", "diserang, lawan penyerang dulu")
                 self.doing("Diserang -> cari penyerang")
                 if self.acquire_target(frame):
+                    self._ua_fail = 0
                     self.find_failures = 0
                     self._engage()
                     return True
+                self._ua_fail += 1
+                if self._ua_fail >= UA_TAB_TRIES:
+                    log.info("HP turun tapi tak ada monster yang bisa di-Tab (racun / pemain / salah baca?) "
+                             "-> lanjut aturan biasa")
                 self._sleep(tick)
                 return True
-            if now - getattr(self, "_lost_at", 0.0) < LOST_GRACE:
+            if now - getattr(self, "_lost_at", 0.0) < LOST_GRACE and not outside_now:
                 self.doing("Cari lagi monster yang lepas")
                 if self.acquire_target(frame):
                     self.find_failures = 0
@@ -1060,7 +1434,7 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
                     return True
                 if not outside and self.homing and not self.homing.get("leash") and self.acquire_target(frame):
                     log.info("Ada monster di dekat (masih di area) -> hajar dulu, lanjut balik")
-                    self.homing = None
+                    self._walk_done("stop", "ada monster di dekat (masih di area), hajar dulu")
                     self._after_kill = False
                     self.find_failures = 0
                     self._engage()                      # serang langsung, jangan tunggu tick berikutnya
@@ -1068,7 +1442,9 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
                 if not self.homing:
                     self._start_homing(now, f"Di luar area (jarak {d:.0f} > {self.acfg['radius']:.0f}) "
                                             f"-> balik ke titik {tuple(self.home['pos'])}, lawan penyerang saja")
+                self._prof("cek target/area")
                 walking = self._home_check(frame, now, after_kill=True)
+                self._prof("jalan (peta/tunggu)")
                 self._after_kill = False
                 # begitu sampai di titik (tidak jalan lagi & sudah di dalam area): langsung cari & serang monster
                 # di tick yang sama, supaya tidak ada jeda sesaat setelah berhenti di titik awal
@@ -1080,8 +1456,11 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
                 return True
             if self.acquire_target(frame):
                 if self.homing:
-                    log.info("Ada monster di dekat -> hajar dulu")
-                    self.homing = None
+                    if self.homing.get("roam"):
+                        self._walk_done("ok", "ketemu monster")
+                    else:
+                        log.info("Ada monster di dekat -> hajar dulu")
+                        self._walk_done("stop", "ada monster di dekat, hajar dulu")
                 # d was None earlier (coords unreadable) so outside=False; re-check now that Tab ran
                 if anchored and self.home:
                     cur = self.coords(frame)
@@ -1120,11 +1499,15 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
         hist.append((now, hp))
         while hist and now - hist[0][0] > HIT_WINDOW:
             hist.popleft()
-        if hp < max(v for _, v in hist) - HIT_DROP:
+        low = hp < max(v for _, v in hist) - HIT_DROP
+        if low and self._hit_pending:           # two readings in a row lower: real damage, not a 1-px misread
+            self._hit_pending = False
             self._hit_at = now                  # HP went down: something is hitting the character
             # count it once: the lower HP is the new reference, a further drop is the next hit
             hist.clear()
             hist.append((now, hp))
+        else:
+            self._hit_pending = low
 
     # ---------- periodic pause at the hunting spot ----------
     def break_left(self, now=None):
@@ -1157,7 +1540,7 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
             self.acquire_target(frame)
             self._sleep(tick)
             return True
-        tol = max(self.acfg["tolerance"], self.MAP_NEAR)
+        tol = self._home_tol()
         d = self._home_dist(frame) if self.home else None
         if self.brk["phase"] == "home":
             if d is None or d <= tol or now - self.brk["since"] > 5 * 60:
@@ -1165,7 +1548,12 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
                     log.warning("Belum sampai titik awal setelah 5 menit -> jeda di sini (jarak %.0f)", d)
                 minutes = float(c.get("minutes", 2))
                 self.brk = {"phase": "pause", "until": now + minutes * 60}
-                self.homing = None
+                if d is not None and d > tol:
+                    self._walk_done("fail", "5 menit belum sampai, jeda di sini")
+                elif self.homing:
+                    self._walk_done("ok", "sampai, mulai jeda")
+                else:
+                    self.homing = None
                 log.info("Di titik awal%s -> jeda %g menit, lalu lanjut berburu",
                          "" if d is None else f" {self.coords(frame)}", minutes)
                 self._note("‖", "Jeda %g menit di titik awal" % minutes)
@@ -1178,8 +1566,9 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
             if res not in ("moving", "arrived"):
                 log.warning("Tidak bisa jalan ke titik awal (%s) -> jeda di sini", res)
                 self.brk["since"] = 0           # pause right here on the next tick
-            if res != "moving":
-                self.homing = None
+                self._walk_done("fail", self._NAV_FAIL.get(res, res) + ", jeda di sini")
+            elif res == "arrived":
+                self._walk_done("ok", "sampai, mulai jeda")
             self._sleep(tick)
             return True
         # pausing
@@ -1191,8 +1580,12 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
             return False
         if d is not None and d > tol + 3 and not self.homing:      # pushed away by a fight: back to the spot
             self._start_homing(now, "Bergeser saat jeda -> balik ke titik awal", purpose="Ke titik awal untuk jeda")
-        if self.homing and self._nav_move(frame, self.homing, tuple(self.home["pos"]), tol, now, 2.0) != "moving":
-            self.homing = None
+        if self.homing:
+            res = self._nav_move(frame, self.homing, tuple(self.home["pos"]), tol, now, 2.0)
+            if res == "arrived":
+                self._walk_done("ok", "kembali ke tempat jeda")
+            elif res != "moving":
+                self._walk_done("fail", self._NAV_FAIL.get(res, res))
         self.doing("Jeda di titik awal (%d:%02d)" % divmod(int(left + 0.99), 60))
         self._sleep(0.5)
         return True
@@ -1288,7 +1681,7 @@ class HuntingBot(TargetingMixin, RecoverMixin, MapMixin, CalibrateMixin):
         long that takes."""
         thp = self.target_hp(frame)
         if self.target_low is None or thp < self.target_low - 0.01:
-            self.target_low, self.target_progress_at = thp, now
+            self.target_low, self.target_progress_at, self.target_hit_at = thp, now, now
             return None
         limit = self.tcfg.get("stuck_seconds", 10)
         if not self.tcfg.get("anti_stuck", True):

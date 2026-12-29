@@ -11,7 +11,7 @@ import time
 import cv2
 import numpy as np
 
-from . import avoid, captcha, diag, textread, vision
+from . import avoid, captcha, diag, skill_monitor, textread, vision
 from .tracker import ExpTracker
 
 log = logging.getLogger("lunabot")
@@ -19,7 +19,8 @@ log = logging.getLogger("lunabot")
 PREVIEW_INTERVAL = 0.12           # seconds between live-preview grabs while the bot waits
 MAP_FRAME_INTERVAL = 0.2          # seconds between frame refreshes while the map overlay is being watched
                                   # (5 Hz: enough for the overlay to react; 20 Hz hammered CDP/Chrome -> lag with 2 windows)
-BUFF_LEARN_SETTLE = 0.8           # seconds to let a buff's icon appear before learning it (first cast only)
+BUFF_RECHECK = 15.0              # buff icon still on at Start -> look again this often until it is gone
+BUFF_LEARN_SETTLE = 1.5          # seconds to let a buff's icon appear before learning it (first cast only)
 
 REST_DEFAULTS = {                # (no resting by sitting any more: sitting doesn't regenerate faster in this game)
     "potion_fail_count": 4,     # potion presses without the bar rising -> "potion empty"
@@ -30,6 +31,8 @@ AREA_DEFAULTS = {
     "enabled": True,            # hunt only around the spot where the bot was first started
     "radius": 30,               # farther than this (map coordinates) -> walk back, fight only attackers
     "tolerance": 2,             # "at the spot" when this close (walking by world-map click is exact)
+    "arrive": 7,                # back at the hunting spot when within this (map units): a little off still
+                                #   counts as "berhasil kembali" (map clicks rarely land exactly on it)
     "max_minutes": 3,           # give up walking back after this long (try again a minute later)
 }
 DEATH_DEFAULTS = {
@@ -68,9 +71,18 @@ HIT_WINDOW = 3.0        # s: HP compared with the highest HP of this long ago ..
 HIT_DROP = 0.008        # ... lower by this much (about 1 px of the HP bar) = the character got hit
 SAFE_AFTER_HIT = 6.0    # s without a hit before walking back to the spot
 CHAT_IDLE = 20.0      # s without the player's key/mouse input -> a chat box left open is no longer "chatting"
+KILL_SURE_HP = 0.03   # target bar gone at/below this HP = surely dead (no 'still alive?' check)
 LOST_TARGET_HP = 0.5  # target gone while the monster still had this much HP -> lost, not killed
 HOME_QUIET = 1.5       # s without any target before walking back to the spot (target bar may flicker)
-ROAM_SHARE = 0.6       # no monster: walk to a random point this far (x the area limit) around the spot at most
+RETURN_STUCK = 14.0    # s balik ke titik tanpa makin dekat sedikit pun -> nyangkut: lawan monster di sini
+                       #   (jangan ESC terus), dan world map dipelajari ulang (tetap lewat world map)
+HARD_STUCK = 60.0      # s target HP tak turun sama sekali -> lepas PAKSA & pindah tempat (juga monster yang tak
+                       #   dihindari / MP habis): dulu diserang selamanya ("bot diam padahal nyala")
+UA_TAB_TRIES = 4       # "diserang" tapi Tab tak dapat monster sekian kali (racun/DoT/pemain/noise bar) -> aturan
+                       #   biasa lagi (balik ke titik / geser), jangan berdiri menekan Tab terus
+FAR_LEASH = 2.0        # lebih jauh dari radius x ini: "diserang" tak dilawan lagi, terus balik ke titik
+COORD_JUMP = 15.0      # koordinat melompat lebih dari ini sekejap -> salah baca? tunggu 1 bacaan konfirmasi
+ROAM_SHARE = 0.6      # no monster: walk to a random point this far (x the area limit) around the spot at most
 LOST_GRACE = 8.0       # s after a target was lost with HP left: look for it again (Tab), never walk back
 POTION_CONFIRM = 3.5   # after a potion, wait (max) this long for the bar to go up before another one
 

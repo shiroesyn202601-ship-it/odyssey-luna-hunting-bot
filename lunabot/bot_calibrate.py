@@ -145,7 +145,8 @@ class CalibrateMixin:
 
     MEASURE_GAP = 0.35        # s between the test presses while measuring
     MEASURE_MAXWAIT = 20.0    # s to wait for the longest cooldown to finish
-    MEASURE_CHANGE = 0.14     # icon brightness must change by at least this fraction to count as "on cooldown"
+    MEASURE_CHANGE = 0.08     # icon brightness within this fraction of baseline = "ready" again (was 0.14: declared
+                              # ready too early, at ~86% recovered -> cooldown read short -> recast kepagian)
 
     @staticmethod
     def _slot_bright(frame, slot):
@@ -173,7 +174,7 @@ class CalibrateMixin:
             self.io.press(e["key"])
             press_t[id(e)] = time.time()
             time.sleep(self.MEASURE_GAP)
-        changed, ready = {}, {}
+        changed, ready, stable, ready_t = {}, {}, {}, {}
         t0 = time.time()
         while time.time() - t0 < self.MEASURE_MAXWAIT and len(ready) < len(entries):
             frame = self.grab()
@@ -185,12 +186,19 @@ class CalibrateMixin:
                 b0, cur = base[k], self._slot_bright(frame, e["slot"])
                 if b0 is None or cur is None:
                     continue
-                diff = abs(cur - b0) > max(8.0, self.MEASURE_CHANGE * b0)
+                diff = abs(cur - b0) > max(6.0, self.MEASURE_CHANGE * b0)
                 if k not in changed:
                     if diff:
                         changed[k] = now
                 elif not diff:
-                    ready[k] = now
+                    s = stable.get(k, 0) + 1            # ikon pulih mendekati baseline (ambang ketat -> benar2 penuh)
+                    stable[k] = s
+                    if s == 1:
+                        ready_t[k] = now                # catat waktu PERTAMA pulih (bukan frame ke-2 -> tanpa bias +1 frame)
+                    if s >= 2:                          # butuh 2 frame beruntun (anti-kedip) sebelum pasti "siap"
+                        ready[k] = ready_t[k]
+                else:
+                    stable[k] = 0                       # sempat berubah lagi -> belum benar-benar siap
             time.sleep(0.04)
         for kind, e in entries:
             k = id(e)

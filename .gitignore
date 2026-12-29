@@ -14,6 +14,8 @@ config.yaml.bak
 config-*.yaml
 avoid.yaml
 avoid-*.yaml
+calibration.yaml
+pengaturan-umum.yaml
 *.log
 .instance-*.lock
 .instance-*.json

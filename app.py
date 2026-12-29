@@ -27,8 +27,6 @@ from lunabot.worker import BotWorker
 
 SLOT_KEYS = [str(i) for i in range(1, 10)] + ["0"] + [f"C+{i}" for i in range(1, 10)] + ["C+0"]
 TARGET_KEYS = [f"F{i}" for i in range(1, 8)]        # F1 = diri sendiri, F2..F7 = anggota party ke-1..6
-# kondisi rotasi skill: label di UI -> nilai di config. AoE = tembak saat monster banyak; Fokus = saat sedikit
-SKILL_WHEN = {"Selalu": "any", "AoE": "multi", "Fokus": "single"}
 
 # panduan verifikasi di game asli, ditampilkan di jendela dalam aplikasi (versi lengkap: PANDUAN-VERIFIKASI.md)
 VERIFY_GUIDE = """Pastikan bot membaca layar game dengan tepat sebelum ditinggal lama. Lakukan sekali per \
@@ -49,11 +47,9 @@ bawah). Untuk uji aman pakai akun test, jangan akun utama.
    • Tekan Tab ke monster. Kotak TARGET harus menyala hijau di bar HP monster dan berkurang saat diserang.
    • Nama monster terbaca: diagnostik/nama-monster/
 
-3. SKILL & ROTASI
-   • Tab Log menampilkan tiap serangan. Untuk KONDISI AoE/Fokus, Log menyebut "Serang AoE (n monster)" /
-     "Serang fokus (n monster)" — pastikan n masuk akal.
-   • Jumlah monster dibaca dari warna (Setelan → Berburu). Kalau warna belum disetel, kondisi diabaikan
-     (skill nembak seperti "Selalu").
+3. SKILL
+   • Tab Log menampilkan tiap serangan skill ("Serang monster (skill)") saat ada target.
+   • Pastikan tombol skill di tab Skill cocok dengan hotbar di game.
 
 4. BUFF
    • Chip "Ikon buff dipelajari" di atas jadi ✔ setelah buff pertama. Diagnostik: diagnostik/kalib-buff.png
@@ -123,16 +119,39 @@ THEMES = {
         "TEXT": "#1b2330", "MUTED": "#5e6a80", "TITLE": "#dde6f5",
         "DISABLED": "#dde3ec", "DISABLED_TEXT": "#9aa6ba",
     },
+    "monokai": {    # Monokai (as in VS Code): olive-black panels, pink / green / yellow / purple accents
+        "appearance": "dark",
+        "BG": "#1e1f1c", "SURFACE": "#272822", "SURFACE2": "#3e3d32", "BORDER": "#49483e",
+        "TEXT": "#f8f8f2", "MUTED": "#a59f85", "TITLE": "#2d2e27",
+        "DISABLED": "#2f302a", "DISABLED_TEXT": "#75715e",
+        # accents too (the other themes keep the default ones below)
+        "ACCENT": "#9668f5", "ACCENT_HOVER": "#ae81ff", "GOLD": "#e6db74",
+        "GREEN": "#7fae22", "GREEN_HOVER": "#a6e22e", "AMBER": "#e8860f", "AMBER_HOVER": "#fd971f",
+        "RED": "#f92672", "BLUE": "#66d9ef", "SWITCH_OFF": "#a3204f",
+        "SB_BG": "#414339", "SB_BTN": "#5b5d4e", "SB_BTN_HOVER": "#75715e",
+    },
 }
-THEME_NAMES = {"Gelap": "dark", "Terang": "light"}      # label shown in Pengaturan -> key stored in config
+THEME_NAMES = {"Monokai": "monokai", "Gelap": "dark", "Terang": "light"}   # label in Pengaturan -> key in config
+DEFAULT_THEME = "monokai"
+# accent / status-bar colours: themes may override them (Monokai does); these are the defaults
+_ACCENT_KEYS = ("ACCENT", "ACCENT_HOVER", "GOLD", "GREEN", "GREEN_HOVER", "AMBER", "AMBER_HOVER", "RED", "BLUE",
+                "SWITCH_OFF", "SB_BG", "SB_BTN", "SB_BTN_HOVER")
+SB_BG, SB_BTN, SB_BTN_HOVER = ACCENT, "#1d4fb8", "#2a5fd0"      # status bar along the bottom
+_ACCENT_DEFAULTS = {k: globals()[k] for k in _ACCENT_KEYS}
 
 
 def apply_palette(name):
-    """Swap the surface / text colours to the chosen theme ('dark' / 'light'). Call before building the UI."""
-    theme = THEMES.get(name) or THEMES["dark"]
+    """Swap the surface / text (and, for Monokai, accent) colours to the chosen theme. Call before building the UI."""
+    theme = THEMES.get(name) or THEMES[DEFAULT_THEME]
     g = globals()
     for k in ("BG", "SURFACE", "SURFACE2", "BORDER", "TEXT", "MUTED", "TITLE", "DISABLED", "DISABLED_TEXT"):
         g[k] = theme[k]
+    for k in _ACCENT_KEYS:
+        g[k] = theme.get(k, _ACCENT_DEFAULTS[k])
+    g["STATUS_COLORS"] = {"Berburu": g["GREEN"], "Pulihkan & balik": g["BLUE"], "Jeda": g["AMBER"],
+                          "Balik untuk jeda": g["AMBER"], "Bangkit...": g["RED"], "Pause": g["AMBER"],
+                          "Kalibrasi...": g["ACCENT"], "Membuka game...": g["BLUE"],
+                          "Login otomatis...": g["BLUE"]}
     try:
         ctk.set_appearance_mode(theme["appearance"])
     except Exception:
@@ -218,7 +237,7 @@ class App(ctk.CTk):
 
         self.cfg = config.load()
         ui0 = self.cfg.get("ui") or {}
-        self._theme = ui0.get("theme", "dark") if ui0.get("theme") in THEMES else "dark"
+        self._theme = ui0.get("theme") if ui0.get("theme") in THEMES else DEFAULT_THEME
         apply_palette(self._theme)
         self._scale_name = ui0.get("scale") if ui0.get("scale") in UI_SCALES else "Normal"
         try:
@@ -233,9 +252,33 @@ class App(ctk.CTk):
         logger = logging.getLogger("lunabot")
         logger.setLevel(logging.INFO)
         logger.addHandler(h)
-        logger.addHandler(logging.FileHandler(instance.log_path(), encoding="utf-8"))
+        fh = logging.FileHandler(instance.log_path(), encoding="utf-8")
+        fh.setFormatter(logging.Formatter("%(asctime)s  %(message)s", "%Y-%m-%d %H:%M:%S"))   # with time: to analyse
+        logger.addHandler(fh)
+        try:
+            from lunabot import diag
+            logger.addHandler(diag.char_log_handler())   # karakter/<nama>/log/bot.log: kept after the app closes
+        except Exception as e:
+            logger.warning("Log per karakter tidak bisa dibuat: %s", e)
+        try:
+            from lunabot import diag
+            diag.activity_logger()              # diagnostik/aktivitas*.log: everything the bot did, in time order
+        except Exception:
+            pass
         cur = config.current_path()
         where = f"{cur.parent.name}" if cur.parent != config.ROOT else cur.name
+        self._profile_name = where if cur.parent != config.ROOT else (
+            "jendela #%d" % instance.SLOT if instance.SLOT > 1 else "utama")
+        try:
+            from lunabot import diag
+            last = diag.last_close_note()       # the app closed by itself last time: say why, with the picture
+            if last:
+                logger.warning("Terakhir kali aplikasi ditutup otomatis:")
+                for ln in last.strip().splitlines():
+                    logger.warning("   %s", ln)
+                logger.info("Log lengkap karakter ini: %s", diag.char_log_dir().resolve().as_uri())
+        except Exception:
+            pass
         if account:
             logger.info("Pengaturan bot milik karakter: %s (folder karakter/).", where)
         elif instance.SLOT > 1:
@@ -254,7 +297,7 @@ class App(ctk.CTk):
         instance.set_account(self.worker.account["username"] if self.worker.account else "")
         self.worker.start()
         self._hidden = False
-        self._wrap = 420 if self.combined else 480
+        self._wrap = 370 if self.combined else 480     # combined: the panel is narrower (icon bar beside it)
         self.preview = None
         if self.combined:
             self._build_combined(ui)
@@ -272,6 +315,7 @@ class App(ctk.CTk):
         self._progress = None
         self._idle_warned = False
         self.after(200, self.refresh)
+        self.after(1500, lambda: __import__("lunabot.notify", fromlist=["warm"]).warm())  # quick first toast
         self._shown_frame = None
         self._big = None
         self._chart_samples = []        # (elapsed_s, exp_pct, kills) sampled while hunting, for the session chart
@@ -360,22 +404,48 @@ class App(ctk.CTk):
             pass
         return None
 
-    # ================= ONE WINDOW: bot panel left, game right =================
+    # ================= ONE WINDOW, VS Code style: icon bar | settings panel | game =================
+    # (key, icon, title) of each view in the panel; Kontrol also holds the log
+    VIEWS = [("home", "⌂", "KONTROL"), ("skill", "⚔", "SKILL & BUFF"),
+             ("potion", "✚", "POTION"), ("set", "☰", "SETELAN PROFIL"), ("stat", "📊", "STATISTIK"),
+             ("update", "⟳", "UPDATE")]
+    BOTTOM_VIEWS = [("umum", "⚙", "PENGATURAN UMUM")]      # at the bottom of the icon bar (like VS Code's gear)
+    SAVE_VIEWS = ("skill", "potion", "set", "umum")
+    PROFILE_VIEWS = ("skill", "potion", "set")              # their settings belong to this character only      # views with settings to save: Simpan button under them
+
     def _build_combined(self, ui):
         self.panel_size = ctk.StringVar(value=ui.get("panel") if ui.get("panel") in PANEL_SIZES else "Normal")
-        self.grid_columnconfigure(0, weight=0)
-        self.grid_columnconfigure(1, weight=1)
+        self.grid_columnconfigure(0, weight=0)          # icon bar
+        self.grid_columnconfigure(1, weight=0)          # settings panel
+        self.grid_columnconfigure(2, weight=1)          # game
         self.grid_rowconfigure(0, weight=1)
-        self.sidebar = ctk.CTkFrame(self, fg_color=BG, corner_radius=0, width=PANEL_SIZES[self.panel_size.get()])
-        self.sidebar.grid(row=0, column=0, sticky="nsw")
-        self.sidebar.pack_propagate(False)
-        self._build_header(self.sidebar)
-        self._build_left(self.sidebar)
-        self._build_right(self.sidebar)
+        self.grid_rowconfigure(1, weight=0)             # status bar (under the two left columns only)
+        self._build_activity_bar()
+        # icon bar + panel together are exactly as wide as the old bot panel -> the game keeps its old size
+        self.sidebar = ctk.CTkFrame(self, fg_color=BG, corner_radius=0,
+                                    width=PANEL_SIZES[self.panel_size.get()] - self.ACT_W)
+        self.sidebar.grid(row=0, column=1, sticky="nsw")
+        self.sidebar.grid_propagate(False)
+        self.sidebar.grid_columnconfigure(0, weight=1)
+        self.sidebar.grid_rowconfigure(1, weight=1)
+        head = ctk.CTkFrame(self.sidebar, fg_color="transparent", height=36)
+        head.grid(row=0, column=0, sticky="ew", padx=12, pady=(8, 0))
+        self._side_title = ctk.CTkLabel(head, text="", font=F(11, "bold"), text_color=MUTED, height=28)
+        self._side_title.pack(side="left")
+        self._side_scope = ctk.CTkLabel(head, text="", font=F(10), text_color=MUTED, height=28)
+        self._side_scope.pack(side="right")
+        self._side_body = ctk.CTkFrame(self.sidebar, fg_color="transparent")
+        self._side_body.grid(row=1, column=0, sticky="nsew")
+        self._build_views(self._side_body)
+        self.btn_save = ctk.CTkButton(self.sidebar, text="💾  Simpan Pengaturan", height=42, corner_radius=12,
+                                      font=F(14, "bold"), command=self.save_settings)
+        self.btn_save.grid(row=2, column=0, sticky="ew", padx=12, pady=(8, 12))
+        self._show_view("home")
+        self._build_status_bar()
 
         self.game_host = tk.Frame(self, bg="#000000", highlightthickness=0, bd=0)
-        self.game_host.grid(row=0, column=1, sticky="nsew")
-        self.game_ph = ctk.CTkLabel(self.game_host, text="\nGame akan tampil di sini\nKlik  \u201cBuka Game\u201d  di panel kiri",
+        self.game_host.grid(row=0, column=2, rowspan=2, sticky="nsew")     # full height, as before
+        self.game_ph = ctk.CTkLabel(self.game_host, text="\nGame akan tampil di sini\nKlik  \u201cBuka Game\u201d  di menu Kontrol (ikon \u2302)",
                                     image=self._logo(96), compound="top", font=F(15), text_color=MUTED,
                                     fg_color="#000000")
         self.game_ph.place(relx=0.5, rely=0.5, anchor="center")
@@ -394,14 +464,16 @@ class App(ctk.CTk):
         # window of the app, not part of the page: the bot's screenshots of the game never contain it)
         self.toast = Overlay(self, alpha=0.75, font_size=28)
         self.feed = ActionFeed(self)            # what the bot pressed / clicked and why, right-middle
+        self.feed_skill = SkillFeed(self)       # pemantau skill TERPISAH (release/cooldown), tepat di bawah feed
         self.status_badge = StatusBadge(self)   # small: "bot aktif", camera turns on / paused (countdown)
         self.map_overlay = MapOverlay(self)     # translucent radius area over the open world map
         self.map_center = MapCenter(self)       # dense red dot at the hunting spot, above the faint radius area
         self.map_radar = MapRadar(self)         # radar sweep on the pin while the map scale is still being learned
         self.annot_overlay = AnnotateOverlay(self)   # "Tandai area di preview": bot's view boxes over the game
+        self.inspector = InspectorOverlay(self)      # inspektur area baca (info + kalibrasi manual), menutupi game
         self._ov_fr = self._ov_info = None      # cache: last frame detect_map ran on + its result (per-frame, not per-tick)
-        self._popups = (self.toast, self.feed, self.status_badge, self.map_overlay, self.map_center,
-                        self.map_radar, self.annot_overlay)
+        self._popups = (self.toast, self.feed, self.feed_skill, self.status_badge, self.map_overlay,
+                        self.map_center, self.map_radar, self.annot_overlay, self.inspector)
         self._badge_state = None
         self._toast_job = None
         self.game_hidden = bool(ui.get("hide_game", False))
@@ -410,6 +482,158 @@ class App(ctk.CTk):
         self.bind("<Control-h>", lambda _: self.toggle_game())
         # a normal maximized window: title bar with minimize / maximize / close stays
         self.after(150, lambda: self.state("zoomed"))
+
+    ACT_W = 40          # icon bar width (CTk units, scaled with the text size like the panel)
+
+    def _build_activity_bar(self):
+        """Column 1: thin bar of icons (like VS Code). An icon opens its view in the panel next to it."""
+        bar = ctk.CTkFrame(self, fg_color=TITLE, corner_radius=0, width=self.ACT_W)
+        bar.grid(row=0, column=0, sticky="ns")
+        bar.pack_propagate(False)
+        tk.Frame(bar, bg=BORDER, width=1).pack(side="right", fill="y")
+        logo = self._logo(22)
+        ctk.CTkLabel(bar, text="" if logo else "☾", image=logo, font=F(15), text_color=GOLD,
+                     fg_color=TITLE, width=38, height=34).pack(side="top", pady=(6, 4))
+        self._act_btns = {}
+        for key, icon, title in self.VIEWS:
+            self._act_btns[key] = self._activity_button(bar, icon, title.capitalize(),
+                                                        lambda k=key: self._show_view(k), side="top")
+        # bottom: general settings (all profiles), then tools that open their own window
+        self._activity_button(bar, "❔", "Panduan / bantuan", lambda: self.open_wizard(force=True),
+                              side="bottom", pady=(0, 8))
+        for key, icon, title in self.BOTTOM_VIEWS:
+            self._act_btns[key] = self._activity_button(bar, icon, "Pengaturan umum (semua profil)",
+                                                        lambda k=key: self._show_view(k), side="bottom")
+        self._activity_button(bar, "🖥", "Semua jendela (dashboard)", self.open_dashboard, side="bottom")
+
+    def _activity_button(self, bar, icon, tip, command, side="top", pady=0):
+        row = tk.Frame(bar, bg=TITLE, highlightthickness=0, bd=0)
+        row.pack(side=side, fill="x", pady=pady)
+        ind = tk.Frame(row, bg=TITLE, width=2, highlightthickness=0, bd=0)       # active marker (left edge)
+        ind.pack(side="left", fill="y")
+        btn = ctk.CTkButton(row, text=icon, width=34, height=34, corner_radius=6, font=F(15),
+                            fg_color="transparent", hover_color=SURFACE2, text_color=MUTED, command=command)
+        btn.pack(side="left", padx=(0, 3), pady=1)
+        self._tooltip(btn, tip)
+        return btn, ind
+
+    def _tooltip(self, widget, text):
+        """Small label next to an icon while the mouse is on it."""
+        tip = {"win": None}
+
+        def show(_e=None):
+            if tip["win"] is not None:
+                return
+            w = tk.Toplevel(self)
+            w.overrideredirect(True)
+            w.attributes("-topmost", True)
+            tk.Label(w, text=text, bg=SURFACE2, fg=TEXT, font=(FONT, 10, "bold"), padx=8, pady=4,
+                     highlightthickness=1, highlightbackground=BORDER).pack()
+            w.geometry("+%d+%d" % (widget.winfo_rootx() + widget.winfo_width() + 6,
+                                   widget.winfo_rooty() + widget.winfo_height() // 2 - 12))
+            tip["win"] = w
+
+        def hide(_e=None):
+            if tip["win"] is not None:
+                tip["win"].destroy()
+                tip["win"] = None
+        widget.bind("<Enter>", show, add="+")
+        widget.bind("<Leave>", hide, add="+")
+        widget.bind("<ButtonPress>", hide, add="+")
+
+    def _build_views(self, parent):
+        """Column 2: one frame per view, only the chosen one is shown. Kontrol = brand, status, buttons + log."""
+        self._tab_panels = {}
+        home = ctk.CTkFrame(parent, fg_color="transparent")
+        self._tab_panels["home"] = home
+        self._build_header(home)
+        self._build_left(home)
+        logwrap = ctk.CTkFrame(home, fg_color="transparent")
+        logwrap.pack(fill="both", expand=True, padx=12, pady=(8, 6))
+        ctk.CTkLabel(logwrap, text="LOG", font=F(9, "bold"), text_color=MUTED, height=16).pack(anchor="w")
+        self._build_log(logwrap)
+        for key, _icon, _title in self.VIEWS[1:] + self.BOTTOM_VIEWS:
+            card = ctk.CTkFrame(parent, corner_radius=12, fg_color=SURFACE, border_width=1, border_color=BORDER)
+            inner = (ctk.CTkScrollableFrame(card, fg_color="transparent") if key == "stat"
+                     else ctk.CTkFrame(card, fg_color="transparent"))
+            inner.pack(fill="both", expand=True, padx=8 if key == "skill" else 12, pady=8 if key == "skill" else 12)
+            card._inner = inner
+            self._tab_panels[key] = card
+        inner = lambda k: self._tab_panels[k]._inner
+        # skill list on top, buff list under it (one view; each half scrolls on its own)
+        sb = inner("skill")
+        sb.grid_columnconfigure(0, weight=1)
+        for r, (title, build) in enumerate((("SKILL", self._build_skill_tab), ("BUFF", self._build_buff_tab))):
+            sec = ctk.CTkFrame(sb, fg_color="transparent")
+            sec.grid(row=r, column=0, sticky="nsew", pady=(0 if r == 0 else 10, 0))
+            sb.grid_rowconfigure(r, weight=1)      # spare height shared out -> the rows grow to fill it
+            top = ctk.CTkFrame(sec, fg_color="transparent")
+            top.pack(fill="x")
+            ctk.CTkLabel(top, text=title, font=F(10, "bold"), text_color=GOLD, height=18).pack(side="left", padx=2)
+            build(sec)
+        self._build_potion_tab(inner("potion"))
+        self._build_stat_tab(inner("stat"))
+        self.gen = {}
+        self._build_general_tab(inner("set"), self.PROFILE_SECTIONS)
+        gen = inner("umum")
+        self._build_general_tab(gen, self.GENERAL_SECTIONS)
+        gen.bind("<Configure>", lambda e: self.mode_info.configure(wraplength=max(250, e.width - 60)), add="+")
+        self._build_update_tab(inner("update"))
+
+    def _show_view(self, key):
+        self._cur_tab = key
+        for k, panel in self._tab_panels.items():
+            panel.pack_forget()
+        pad = (0, 0) if key == "home" else (12, 12)
+        self._tab_panels[key].pack(fill="both", expand=True, padx=pad, pady=(4, 0 if key == "home" else 4))
+        for k, (btn, ind) in self._act_btns.items():
+            on = k == key
+            btn.configure(text_color=TEXT if on else MUTED, fg_color=SURFACE2 if on else "transparent")
+            ind.configure(bg=ACCENT if on else TITLE)
+        self._side_title.configure(text=dict((k, t) for k, _i, t in self.VIEWS + self.BOTTOM_VIEWS)[key])
+        self._side_scope.configure(
+            text=("👤 profil: " + self._profile_name) if key in self.PROFILE_VIEWS else
+            ("🌐 berlaku untuk semua profil" if key == "umum" else ""),
+            text_color=GOLD if key in self.PROFILE_VIEWS else BLUE)
+        if key in self.SAVE_VIEWS:
+            self.btn_save.grid()
+        else:
+            self.btn_save.grid_remove()
+        if key == "stat":
+            try:
+                self._update_stat_tab(self.worker, self.worker.bot, self.worker.bot.stats if self.worker.bot else {})
+            except Exception:
+                pass
+
+    def _build_status_bar(self):
+        """Thin bar under the two left columns (like VS Code's): status, kills, time + start / pause, in view
+        whatever panel is open. Not under the game: the game keeps its full height."""
+        bar = ctk.CTkFrame(self, fg_color=SB_BG, corner_radius=0, height=28)
+        bar.grid(row=1, column=0, columnspan=2, sticky="ew")
+        bar.pack_propagate(False)
+        white = "#ffffff"
+        self.sb_dot = ctk.CTkLabel(bar, text="●", font=F(12), text_color=white, height=26)
+        self.sb_dot.pack(side="left", padx=(12, 4))
+        self.sb_status = ctk.CTkLabel(bar, text="", font=F(11, "bold"), text_color=white, height=26)
+        self.sb_status.pack(side="left", padx=(0, 14))
+        self.sb_kills = ctk.CTkLabel(bar, text="", font=F(11), text_color=white, height=26)
+        self.sb_kills.pack(side="left", padx=(0, 14))
+        self.sb_time = ctk.CTkLabel(bar, text="", font=F(11), text_color=white, height=26)
+        self.sb_time.pack(side="left")
+        self.sb_main = ctk.CTkButton(bar, text="▶  Mulai", width=96, height=22, corner_radius=6,
+                                     font=F(11, "bold"), fg_color=SB_BTN, hover_color=SB_BTN_HOVER,
+                                     text_color=white, text_color_disabled="#b9b9b0", command=self.toggle_run)
+        self.sb_main.pack(side="right", padx=(0, 8), pady=3)
+
+    def _update_status_bar(self, w, stats, el):
+        if not hasattr(self, "sb_status"):
+            return
+        self.sb_status.configure(text=w.status or "-")
+        col = STATUS_COLORS.get(w.status, "#ffffff")
+        self.sb_dot.configure(text_color="#ffffff" if col == ACCENT else col)    # accent dot vanishes on the bar
+        kills = stats.get("kills")
+        self.sb_kills.configure(text=f"⚔ Kill {kills if kills is not None else '-'}")
+        self.sb_time.configure(text=f"⏱ {el // 3600:02d}:{el % 3600 // 60:02d}:{el % 60:02d}")
 
     def _schedule_fit(self):
         if self._fit_job:
@@ -424,10 +648,11 @@ class App(ctk.CTk):
 
 
     def set_panel_size(self, name):
-        self.sidebar.configure(width=PANEL_SIZES[name])
+        self.sidebar.configure(width=PANEL_SIZES[name] - self.ACT_W)   # + icon bar = the old panel width
         saved = config.load()
         saved.setdefault("ui", {})["panel"] = name      # remembered without touching other unsaved settings
         config.save(saved)
+        config.save_global_settings(saved)
         self.cfg.setdefault("ui", {})["panel"] = name
 
     def _apply_scale(self, name):
@@ -440,6 +665,7 @@ class App(ctk.CTk):
         saved = config.load()
         saved.setdefault("ui", {})["scale"] = name
         config.save(saved)
+        config.save_global_settings(saved)
         self.cfg.setdefault("ui", {})["scale"] = name
 
     def open_game(self):
@@ -451,7 +677,25 @@ class App(ctk.CTk):
             self.worker.send("open")
 
     # ================= HEADER (brand row, dark-modern) =================
+    def _compact(self):
+        """VS Code layout: the Kontrol view is drawn small and dense."""
+        return bool(getattr(self, "_act_btns", None))
+
+    def _build_header_compact(self, parent):
+        """One thin line: account on the left, status on the right (logo / version: icon bar & title bar)."""
+        bar = ctk.CTkFrame(parent, fg_color="transparent", height=24)
+        bar.pack(fill="x", padx=12, pady=(2, 0))
+        self.account_lbl = ctk.CTkLabel(bar, text="", font=F(11, "bold"), text_color=MUTED, height=22)
+        self.account_lbl.pack(side="left")
+        self._show_account()
+        self.status_lbl = ctk.CTkLabel(bar, text="", font=F(11, "bold"), height=22)
+        self.status_lbl.pack(side="right")
+        self.status_dot = ctk.CTkLabel(bar, text="●", font=F(11), text_color=MUTED, height=22)
+        self.status_dot.pack(side="right", padx=(0, 4))
+
     def _build_header(self, parent=None):
+        if parent is not None and self._compact():
+            return self._build_header_compact(parent)
         bar = ctk.CTkFrame(parent or self, fg_color="transparent")
         if parent:
             bar.pack(fill="x", padx=14, pady=(12, 4))
@@ -483,12 +727,13 @@ class App(ctk.CTk):
         self._show_account()
 
         # quick tools: dashboard (all windows) + help/wizard
-        tools = ctk.CTkFrame(bar, fg_color="transparent")
-        tools.grid(row=0, column=2, rowspan=2, sticky="e", padx=(0, 8))
-        tbtn = dict(width=34, height=30, corner_radius=9, fg_color=SURFACE2, hover_color=ACCENT,
-                    border_width=1, border_color=BORDER, font=F(15, "bold"), text_color=TEXT)
-        ctk.CTkButton(tools, text="🖥", command=self.open_dashboard, **tbtn).pack(side="left", padx=(0, 5))
-        ctk.CTkButton(tools, text="❔", command=lambda: self.open_wizard(force=True), **tbtn).pack(side="left")
+        if not getattr(self, "_act_btns", None):     # VS Code layout: these sit in the icon bar instead
+            tools = ctk.CTkFrame(bar, fg_color="transparent")
+            tools.grid(row=0, column=2, rowspan=2, sticky="e", padx=(0, 8))
+            tbtn = dict(width=34, height=30, corner_radius=9, fg_color=SURFACE2, hover_color=ACCENT,
+                        border_width=1, border_color=BORDER, font=F(15, "bold"), text_color=TEXT)
+            ctk.CTkButton(tools, text="🖥", command=self.open_dashboard, **tbtn).pack(side="left", padx=(0, 5))
+            ctk.CTkButton(tools, text="❔", command=lambda: self.open_wizard(force=True), **tbtn).pack(side="left")
 
         # status pill (soft-tinted, pushed to the right)
         pill = ctk.CTkFrame(bar, fg_color=SURFACE, corner_radius=16, border_width=1, border_color=BORDER)
@@ -525,7 +770,70 @@ class App(ctk.CTk):
                       fg_color=SURFACE2, hover_color=ACCENT, border_width=1, border_color=BORDER,
                       command=self.open_big_preview).place(relx=1.0, x=-14, y=14, anchor="ne")
 
+    def _build_status_compact(self, left):
+        """Kontrol view, VS Code style: thin steps, slim vitals, one stats strip, small buttons."""
+        gap = 6
+        steps = ctk.CTkFrame(left, fg_color="transparent")
+        steps.pack(fill="x", pady=(6, 0))
+        self.step_lbls = []
+        for i, name in enumerate(("Buka Game", "Masuk Map", "Kalibrasi", "Mulai")):
+            lbl = ctk.CTkLabel(steps, text="", font=F(9, "bold"), corner_radius=5, height=20,
+                               fg_color=SURFACE, text_color=MUTED)
+            lbl.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 3, 0))
+            steps.grid_columnconfigure(i, weight=1, uniform="step")
+            self.step_lbls.append((lbl, name))
+        card = ctk.CTkFrame(left, corner_radius=6, border_width=1)
+        card.pack(fill="x", pady=(gap, 0))
+        card.grid_columnconfigure(1, weight=1)
+        self.hp_bar, self.hp_lbl = self._vital_row(card, "HP", RED, 0)
+        self.mp_bar, self.mp_lbl = self._vital_row(card, "MP", BLUE, 1)
+        self.exp_bar, self.exp_lbl = self._vital_row(card, "EXP", GOLD, 2)
+        stats = ctk.CTkFrame(left, corner_radius=6, fg_color=BORDER)
+        stats.pack(fill="x", pady=(gap, 0))
+        self.stat_lbls = {}
+        for i, (k, t, color) in enumerate([("kills", "KILL", GOLD), ("kph", "KILL/JAM", GOLD),
+                                           ("xph", "EXP/JAM", GOLD), ("eta", "NAIK LVL", TEXT),
+                                           ("time", "WAKTU", TEXT)]):
+            cell = ctk.CTkFrame(stats, fg_color=SURFACE, corner_radius=0)
+            cell.grid(row=0, column=i, sticky="nsew", padx=(1, 1 if i == 4 else 0), pady=1)
+            stats.grid_columnconfigure(i, weight=1, uniform="stat")
+            ctk.CTkLabel(cell, text=t, font=F(8, "bold"), text_color=MUTED, height=12).pack(pady=(3, 0))
+            self.stat_lbls[k] = ctk.CTkLabel(cell, text="-", font=F(12, "bold"), text_color=color, height=17)
+            self.stat_lbls[k].pack(pady=(0, 3))
+        self.btn_main = ctk.CTkButton(left, text="", height=32, corner_radius=6, font=F(13, "bold"),
+                                      command=self.toggle_run)
+        self.btn_main.pack(fill="x", pady=(gap, 0))
+        row = ctk.CTkFrame(left, fg_color="transparent")
+        row.pack(fill="x", pady=(gap, 0))
+        tool = dict(height=26, corner_radius=5, fg_color=SURFACE, hover_color=SURFACE2, border_width=1,
+                    border_color=BORDER, font=F(10, "bold"), text_color=TEXT, compound="left")
+        ic = 15
+        self._ic_open = (self._emoji_image("🖥️", ic), self._emoji_image("🖥️", ic, dim=True))
+        self._ic_cal = (self._emoji_image("🎯", ic), self._emoji_image("🎯", ic, dim=True))
+        self._ic_reset = (self._emoji_image("🔄", ic), self._emoji_image("🔄", ic, dim=True))
+        self._ic_hide = (self._emoji_image("🙈", ic), self._emoji_image("🙈", ic, dim=True))
+        self._ic_show = (self._emoji_image("👀", ic), self._emoji_image("👀", ic, dim=True))
+        self.btn_open = ctk.CTkButton(row, text="Buka", image=self._ic_open[0], command=self.open_game, **tool)
+        self.btn_cal = ctk.CTkButton(row, text="Kalibrasi", image=self._ic_cal[0],
+                                     command=lambda: self.worker.send("calibrate"), **tool)
+        self.btn_vis = ctk.CTkButton(row, text="Sembunyi", image=self._ic_hide[0], command=self.toggle_window, **tool)
+        self.btn_reset = ctk.CTkButton(row, text="Reset", image=self._ic_reset[0],
+                                       command=lambda: self.worker.send("reset_stats"), **tool)
+        btns = [self.btn_open, self.btn_cal, self.btn_vis, self.btn_reset]
+        self.btn_new = None
+        if self.cfg.get("mode", "browser") == "browser":
+            plus = dict(tool)
+            plus.update(text_color=ACCENT, border_color=ACCENT)
+            self.btn_new = ctk.CTkButton(row, text="Game", image=self._emoji_image("➕", ic),
+                                         command=self.open_another, **plus)
+            btns.append(self.btn_new)
+        for i, b in enumerate(btns):
+            b.grid(row=0, column=i, padx=(0 if i == 0 else 4, 0), sticky="ew")
+            row.grid_columnconfigure(i, weight=1, uniform="act")
+
     def _build_status(self, left):
+        if self._compact():
+            return self._build_status_compact(left)
         gap = 8
         # ---- stepper: 4 pills with step numbers, chevrons between ----
         steps = ctk.CTkFrame(left, fg_color="transparent")
@@ -584,7 +892,7 @@ class App(ctk.CTk):
                                       command=self.open_game, **ghost)
         self.btn_cal = ctk.CTkButton(row, text="Kalibrasi", image=self._ic_cal[0],
                                      command=lambda: self.worker.send("calibrate"), **ghost)
-        self.btn_vis = ctk.CTkButton(row, text="Sembunyikan", image=self._ic_hide[0],
+        self.btn_vis = ctk.CTkButton(row, text="Sembunyi", image=self._ic_hide[0],
                                      command=self.toggle_window, **ghost)
         self.btn_reset = ctk.CTkButton(row, text="Reset", image=self._ic_reset[0],
                                        command=lambda: self.worker.send("reset_stats"), **ghost)
@@ -688,15 +996,17 @@ class App(ctk.CTk):
 
     def _vital_row(self, card, name, color, idx):
         """One HP/MP/EXP line inside the shared vitals card: colored tag, thin bar, value on the right. Compact."""
-        pady = (6 if idx == 0 else 2, 6 if idx == 2 else 2)
-        ctk.CTkLabel(card, text=name, font=F(11, "bold"), text_color=color, width=30, height=16, anchor="w").grid(
-            row=idx, column=0, sticky="w", padx=(12, 8), pady=pady)
-        bar = ctk.CTkProgressBar(card, progress_color=color, fg_color=SURFACE2, height=7, corner_radius=4)
+        c = self._compact()
+        pady = ((4 if c else 6) if idx == 0 else (1 if c else 2), (4 if c else 6) if idx == 2 else (1 if c else 2))
+        ctk.CTkLabel(card, text=name, font=F(10 if c else 11, "bold"), text_color=color, width=30,
+                     height=14 if c else 16, anchor="w").grid(row=idx, column=0, sticky="w",
+                                                              padx=(10 if c else 12, 6 if c else 8), pady=pady)
+        bar = ctk.CTkProgressBar(card, progress_color=color, fg_color=SURFACE2, height=5 if c else 7, corner_radius=3)
         bar.set(0)
         bar.grid(row=idx, column=1, sticky="ew", pady=pady)
         lbl = ctk.CTkLabel(card, text="-", font=ctk.CTkFont(family="Consolas", size=10, weight="bold"),
-                           text_color=MUTED, width=150, height=16, anchor="e")
-        lbl.grid(row=idx, column=2, sticky="e", padx=(8, 12), pady=pady)
+                           text_color=MUTED, width=150, height=14 if c else 16, anchor="e")
+        lbl.grid(row=idx, column=2, sticky="e", padx=(8, 10 if c else 12), pady=pady)
         return bar, lbl
 
     # ================= RIGHT: settings & log =================
@@ -729,7 +1039,10 @@ class App(ctk.CTk):
             b.grid(row=0, column=i, sticky="ew", padx=(4 if i == 0 else 2, 4 if i == last else 0), pady=4)
             nav.grid_columnconfigure(i, weight=1, uniform="tab")
             self._tab_btns[key] = b
-            self._tab_panels[key] = ctk.CTkFrame(body, fg_color="transparent")
+            # Statistik bisa lebih tinggi dari panel (kesiapan + grafik + ringkasan) -> scrollable biar RINGKASAN
+            # tidak terpotong di window pendek. Tab lain cukup frame biasa.
+            self._tab_panels[key] = (ctk.CTkScrollableFrame(body, fg_color="transparent") if key == "stat"
+                                     else ctk.CTkFrame(body, fg_color="transparent"))
 
         self._build_skill_tab(self._tab_panels["skill"])
         self._build_buff_tab(self._tab_panels["buff"])
@@ -740,8 +1053,16 @@ class App(ctk.CTk):
         # wrap the mode info to the panel width so it is not cut off on small windows
         gen.bind("<Configure>", lambda e: self.mode_info.configure(wraplength=max(250, e.width - 60)), add="+")
         self._build_update_tab(self._tab_panels["update"])
-        log_tab = self._tab_panels["log"]
-        self.log_box = ctk.CTkTextbox(log_tab, font=ctk.CTkFont(family="Consolas", size=12), corner_radius=8,
+        self._build_log(self._tab_panels["log"])
+        self._show_tab("log")
+
+        self.btn_save = ctk.CTkButton(right, text="💾  Simpan Pengaturan", height=44, corner_radius=12,
+                                      font=F(14, "bold"), command=self.save_settings)
+        self.btn_save.grid(row=2, column=0, sticky="ew", pady=(10, 0))
+
+    def _build_log(self, log_tab):
+        self.log_box = ctk.CTkTextbox(log_tab, font=ctk.CTkFont(family="Consolas", size=11 if self._compact() else 12),
+                                      corner_radius=6 if self._compact() else 8,
                                       border_width=1)
         self.log_box.pack(fill="both", expand=True)
         tb = self.log_box._textbox
@@ -749,14 +1070,16 @@ class App(ctk.CTk):
         tb.tag_config("error", foreground=RED)
         tb.tag_config("good", foreground=GREEN)
         tb.tag_config("kill", foreground=GOLD)
+        tb.tag_config("link", foreground="#4ea3ff", underline=True)
+        tb.tag_bind("link", "<Enter>", lambda _e: tb.configure(cursor="hand2"))
+        tb.tag_bind("link", "<Leave>", lambda _e: tb.configure(cursor=""))
+        tb.tag_bind("link", "<Button-1>", self._open_log_link)
         self.log_box.configure(state="disabled")
-        self._show_tab("log")
-
-        self.btn_save = ctk.CTkButton(right, text="💾  Simpan Pengaturan", height=44, corner_radius=12,
-                                      font=F(14, "bold"), command=self.save_settings)
-        self.btn_save.grid(row=2, column=0, sticky="ew", pady=(10, 0))
 
     def _show_tab(self, key):
+        if getattr(self, "_act_btns", None):        # VS Code layout: tabs are views of the side panel
+            self._show_view({"log": "home", "buff": "skill"}.get(key, key))
+            return
         self._cur_tab = key
         for k, panel in self._tab_panels.items():
             panel.pack_forget()
@@ -772,9 +1095,9 @@ class App(ctk.CTk):
     def _hint(self, parent, text):
         return ctk.CTkLabel(parent, text=text, wraplength=self._wrap, justify="left", font=F(12), text_color=MUTED)
 
-    # (title, width, weight) — TOMBOL & KONDISI stretch to fill the panel; ✕ stays fixed at the right
-    _SKILL_COLS = [("#", 20, 0), ("IKON", 32, 0), ("AKTIF", 38, 0), ("TOMBOL", 64, 1),
-                   ("CD (dtk)", 64, 0), ("KONDISI", 82, 1), ("≥MOB", 44, 0), ("", 26, 0)]
+    # (title, width, weight) — only TOMBOL stretches to absorb slack; value cols stay small; ✕ fixed at the right
+    _SKILL_COLS = [("#", 22, 0), ("IKON", 34, 0), ("AKTIF", 44, 0), ("TOMBOL", 80, 1),
+                   ("COOLDOWN (dtk)", 90, 1)]
 
     @staticmethod
     def _config_cols(frame, cols):
@@ -804,126 +1127,131 @@ class App(ctk.CTk):
 
     def _build_skill_tab(self, tab):
         head = ctk.CTkFrame(tab, fg_color="transparent")
-        head.pack(fill="x", padx=6, pady=(2, 2))
+        head.pack(fill="x", padx=6, pady=(0, 0))
         self._config_cols(head, self._SKILL_COLS)
         for i, (t, _, _) in enumerate(self._SKILL_COLS):
-            ctk.CTkLabel(head, text=t, anchor="w", font=F(10, "bold"), text_color=MUTED).grid(
-                row=0, column=i, padx=4, sticky="ew")
-        self.skill_frame = ctk.CTkScrollableFrame(tab, fg_color="transparent")
+            ctk.CTkLabel(head, text=t, anchor="w", font=F(self.ROW_FONT - 2, "bold"), text_color=MUTED,
+                         height=16).grid(row=0, column=i, padx=4, sticky="ew")
+        self.skill_frame = self._rows_frame(tab)
         self.skill_frame.pack(fill="both", expand=True)
         self.skill_rows = []
         for s in self.cfg.get("skills") or []:
             self._add_skill_row(s)
-        ctk.CTkButton(tab, text="＋  Tambah skill", width=150, height=28, corner_radius=10, fg_color=SURFACE2,
-                      hover_color=BORDER, border_width=1, border_color=BORDER, font=F(12, "bold"),
-                      command=lambda: self._add_skill_row({"key": "3", "cooldown": 5})).pack(
-            anchor="w", pady=(4, 2))
-        self._note(tab, "Skill ditembak dari atas ke bawah (prioritas). KONDISI: Selalu = kapan saja; "
-                        "AoE = hanya saat monster di sekitar ≥ angka ≥MOB; Fokus = hanya saat monster < angka itu. "
-                        "Jumlah monster dibaca dari warna (Setelan → Berburu); kalau warna belum disetel, kondisi "
-                        "diabaikan (skill tetap nembak seperti 'Selalu').")
+        self._fill_skill_rows()
+
+    SKILL_ROWS = 10     # always 10 skill rows (keys 1..0), no add / remove buttons
+
+    def _fill_skill_rows(self):
+        """Top the skill list up to 10 rows: the free 1..0 keys, OFF (the bot only uses the ones ticked AKTIF)."""
+        used = {str(r["key"].get()).upper() for r in self.skill_rows}
+        free = [k for k in SLOT_KEYS if not k.startswith("C+") and k not in used]
+        while len(self.skill_rows) < self.SKILL_ROWS:
+            self._add_skill_row({"key": free.pop(0) if free else "0", "cooldown": 1.0, "enabled": False})
 
     # (title, width, weight) — only TOMBOL stretches to absorb slack; value cols stay small; ✕ fixed at the right
+    def _rows_frame(self, tab):
+        """Holder of the 10 skill / buff rows. VS Code layout: a plain frame whose rows stretch to fill the panel
+        height (no scrolling, no empty gap); the old layout keeps its scrolling list."""
+        if getattr(self, "_act_btns", None):
+            return ctk.CTkFrame(tab, fg_color="transparent")
+        return ctk.CTkScrollableFrame(tab, fg_color="transparent")
+
+    ROW_FONT = 10       # skill / buff row text
+    ROW_H = 20          # skill / buff row height: compact, so 10 skills + 10 buffs fit without scrolling
     _BUFF_COLS = [("#", 22, 0), ("IKON", 34, 0), ("AKTIF", 44, 0), ("TOMBOL", 78, 1), ("TARGET", 48, 0),
-                  ("PILIH", 56, 0), ("TIAP (mnt)", 56, 0), ("", 26, 0)]
+                  ("PILIH", 56, 0), ("TIAP (mnt)", 56, 0)]
 
     def _build_buff_tab(self, tab):
         bo = self.cfg.get("buff_options") or {}
         self.buff_check_active = ctk.BooleanVar(value=bool(bo.get("check_active", True)))
         ctk.CTkCheckBox(tab, text="Saat mulai, lewati buff yang masih aktif (ikonnya tampil di kanan info karakter)",
-                        variable=self.buff_check_active, font=F(11)).pack(anchor="w", pady=(2, 4))
+                        variable=self.buff_check_active, font=F(self.ROW_FONT - 1), height=18, checkbox_width=18,
+                        checkbox_height=18).pack(anchor="w", pady=(0, 2))
         head = ctk.CTkFrame(tab, fg_color="transparent")
-        head.pack(fill="x", padx=6, pady=(2, 2))
+        head.pack(fill="x", padx=6, pady=(0, 0))
         self._config_cols(head, self._BUFF_COLS)
         for i, (t, _, _) in enumerate(self._BUFF_COLS):
-            ctk.CTkLabel(head, text=t, anchor="w", font=F(10, "bold"), text_color=MUTED).grid(
-                row=0, column=i, padx=4, sticky="ew")
-        self.buff_frame = ctk.CTkScrollableFrame(tab, fg_color="transparent")
+            ctk.CTkLabel(head, text=t, anchor="w", font=F(self.ROW_FONT - 2, "bold"), text_color=MUTED,
+                         height=16).grid(row=0, column=i, padx=4, sticky="ew")
+        self.buff_frame = self._rows_frame(tab)
         self.buff_frame.pack(fill="both", expand=True)
         self.buff_rows = []
         for b in self.cfg.get("buffs") or []:
             self._add_buff_row(b)
-        ctk.CTkButton(tab, text="＋  Tambah buff", width=150, height=28, corner_radius=10, fg_color=SURFACE2,
-                      hover_color=BORDER, border_width=1, border_color=BORDER, font=F(12, "bold"),
-                      command=lambda: self._add_buff_row({"key": "5", "interval": 600})).pack(
-            anchor="w", pady=(4, 2))
+        self._fill_buff_rows()
+
+    BUFF_ROWS = 10      # always 10 buff rows (one per buff-row slot), no add / remove buttons
+
+    def _fill_buff_rows(self):
+        """Top the buff list up to 10 rows: the free C+1..C+0 keys, OFF (the bot only casts the ones ticked AKTIF)."""
+        used = {str(r["key"].get()).upper() for r in self.buff_rows}
+        free = [k for k in SLOT_KEYS if k.startswith("C+") and k not in used]
+        while len(self.buff_rows) < self.BUFF_ROWS:
+            self._add_buff_row({"key": free.pop(0) if free else "C+0", "interval": 600, "enabled": False})
 
     def _add_buff_row(self, b):
-        if len(self.buff_rows) >= 10:
+        if len(self.buff_rows) >= self.BUFF_ROWS:
             return
         # target: which key to select before this buff (F1 = self, F2..F7 = party). Backward-compat with old "pre".
         tgt = str(b.get("target", "F1")).strip().upper()
         if tgt not in TARGET_KEYS:
             tgt = "F1"
-        f = ctk.CTkFrame(self.buff_frame, fg_color=SURFACE2, corner_radius=8)
-        f.pack(fill="x", pady=3)
+        f = ctk.CTkFrame(self.buff_frame, fg_color=SURFACE2, corner_radius=5)
+        f.pack(fill="both", expand=True, pady=1)     # grows with the spare height (fixed 10 rows)
+        f.grid_rowconfigure(0, weight=1)
+        H = self.ROW_H
         self._config_cols(f, self._BUFF_COLS)
         row = {"frame": f, "enabled": ctk.BooleanVar(value=b.get("enabled", True)),
                "key": ctk.StringVar(value=str(b.get("key", "5"))), "icon": b.get("icon", ""),
                "target_on": ctk.BooleanVar(value=bool(b.get("target_on", b.get("pre", True)))),
                "target": ctk.StringVar(value=tgt)}
         cw = [c for _, c, _ in self._BUFF_COLS]
-        row["num"] = ctk.CTkLabel(f, text="", font=F(13, "bold"), text_color=GOLD)
-        row["num"].grid(row=0, column=0, padx=(4, 0), pady=5)
-        row["_img"] = self._slot_icon(row["icon"], 26)
-        ctk.CTkLabel(f, text="", image=row["_img"]).grid(row=0, column=1, padx=4)
-        ctk.CTkCheckBox(f, text="", width=24, height=28, variable=row["enabled"]).grid(row=0, column=2, padx=4)
-        ctk.CTkOptionMenu(f, values=SLOT_KEYS, variable=row["key"], width=cw[3], height=28,
-                          font=F(11)).grid(row=0, column=3, padx=4, sticky="ew")
-        tgt_menu = ctk.CTkOptionMenu(f, values=TARGET_KEYS, variable=row["target"], width=cw[5], height=28,
-                                     font=F(11), dynamic_resizing=False)
-        sw = ctk.CTkSwitch(f, text="", width=cw[4], switch_width=34, switch_height=18,
+        row["num"] = ctk.CTkLabel(f, text="", font=F(self.ROW_FONT, "bold"), text_color=GOLD, height=H)
+        row["num"].grid(row=0, column=0, padx=(4, 0), pady=1)
+        row["_img"] = self._slot_icon(row["icon"], H - 2)
+        ctk.CTkLabel(f, text="", image=row["_img"], height=H).grid(row=0, column=1, padx=4)
+        ctk.CTkCheckBox(f, text="", width=20, height=H, checkbox_width=16, checkbox_height=16, variable=row["enabled"]).grid(row=0, column=2, padx=4)
+        ctk.CTkOptionMenu(f, values=SLOT_KEYS, variable=row["key"], width=cw[3], height=H,
+                          font=F(self.ROW_FONT), dropdown_font=F(self.ROW_FONT)).grid(row=0, column=3, padx=4, sticky="ew")
+        tgt_menu = ctk.CTkOptionMenu(f, values=TARGET_KEYS, variable=row["target"], width=cw[5], height=H,
+                                     font=F(self.ROW_FONT), dropdown_font=F(self.ROW_FONT), dynamic_resizing=False)
+        sw = ctk.CTkSwitch(f, text="", width=cw[4], switch_width=28, switch_height=14,
                            variable=row["target_on"],
                            command=lambda: tgt_menu.configure(state="normal" if row["target_on"].get() else "disabled"))
         sw.grid(row=0, column=4, padx=4)
         tgt_menu.grid(row=0, column=5, padx=4)
         tgt_menu.configure(state="normal" if row["target_on"].get() else "disabled")
-        row["interval"] = ctk.CTkEntry(f, width=cw[6], height=28, border_width=1, justify="center")
+        row["interval"] = ctk.CTkEntry(f, width=cw[6], height=H, border_width=1, justify="center",
+                                       font=F(self.ROW_FONT))
         row["interval"].insert(0, f"{float(b.get('interval', 600)) / 60:g}")
         row["interval"].grid(row=0, column=6, padx=4)
 
-        def remove():
-            f.destroy()
-            self.buff_rows.remove(row)
-            self._renumber_buffs()
-        ctk.CTkButton(f, text="✕", width=26, height=28, fg_color="transparent", hover_color="#5a2a3a",
-                      text_color=RED, command=remove).grid(row=0, column=7, padx=4)
         self.buff_rows.append(row)
         self._renumber_buffs()
 
     def _add_skill_row(self, s):
-        if len(self.skill_rows) >= 20:
+        if len(self.skill_rows) >= self.SKILL_ROWS:
             return
-        f = ctk.CTkFrame(self.skill_frame, fg_color=SURFACE2, corner_radius=8)
-        f.pack(fill="x", pady=3)
+        f = ctk.CTkFrame(self.skill_frame, fg_color=SURFACE2, corner_radius=5)
+        f.pack(fill="both", expand=True, pady=1)     # grows with the spare height (fixed 10 rows)
+        f.grid_rowconfigure(0, weight=1)
+        H = self.ROW_H
         self._config_cols(f, self._SKILL_COLS)
-        when_label = next((k for k, v in SKILL_WHEN.items() if v == str(s.get("when", "any")).lower()), "Selalu")
         row = {"frame": f, "enabled": ctk.BooleanVar(value=s.get("enabled", True)),
-               "key": ctk.StringVar(value=str(s.get("key", "1"))), "icon": s.get("icon", ""),
-               "when": ctk.StringVar(value=when_label)}
+               "key": ctk.StringVar(value=str(s.get("key", "1"))), "icon": s.get("icon", "")}
         cw = [c for _, c, _ in self._SKILL_COLS]
-        row["num"] = ctk.CTkLabel(f, text="", font=F(13, "bold"), text_color=GOLD)
-        row["num"].grid(row=0, column=0, padx=(4, 0), pady=5)
-        row["_img"] = self._slot_icon(row["icon"], 26)
-        ctk.CTkLabel(f, text="", image=row["_img"]).grid(row=0, column=1, padx=4)
-        ctk.CTkCheckBox(f, text="", width=24, height=24, variable=row["enabled"]).grid(row=0, column=2, padx=4)
-        ctk.CTkOptionMenu(f, values=SLOT_KEYS, variable=row["key"], width=cw[3], height=28, font=F(11)).grid(
-            row=0, column=3, padx=3, sticky="ew")
-        row["cooldown"] = ctk.CTkEntry(f, width=cw[4], height=28, border_width=1, justify="center")
+        row["num"] = ctk.CTkLabel(f, text="", font=F(self.ROW_FONT, "bold"), text_color=GOLD, height=H)
+        row["num"].grid(row=0, column=0, padx=(4, 0), pady=1)
+        row["_img"] = self._slot_icon(row["icon"], H - 2)
+        ctk.CTkLabel(f, text="", image=row["_img"], height=H).grid(row=0, column=1, padx=4)
+        ctk.CTkCheckBox(f, text="", width=20, height=H, checkbox_width=16, checkbox_height=16, variable=row["enabled"]).grid(row=0, column=2, padx=4)
+        ctk.CTkOptionMenu(f, values=SLOT_KEYS, variable=row["key"], width=cw[3], height=H, font=F(self.ROW_FONT),
+                          dropdown_font=F(self.ROW_FONT)).grid(
+            row=0, column=3, padx=4, sticky="ew")
+        row["cooldown"] = ctk.CTkEntry(f, width=cw[4], height=H, border_width=1, justify="center",
+                                       font=F(self.ROW_FONT))
         row["cooldown"].insert(0, str(s.get("cooldown", 1.0)))
-        row["cooldown"].grid(row=0, column=4, padx=3, sticky="ew")
-        row["mobs"] = ctk.CTkEntry(f, width=cw[6], height=28, border_width=1, justify="center")
-        row["mobs"].insert(0, str(int(s.get("mobs", 2) or 2)))
-
-        def sync_mobs(*_):
-            row["mobs"].configure(state="normal" if SKILL_WHEN.get(row["when"].get(), "any") != "any" else "disabled")
-        ctk.CTkOptionMenu(f, values=list(SKILL_WHEN), variable=row["when"], width=cw[5], height=28, font=F(11),
-                          dynamic_resizing=False, command=lambda _v: sync_mobs()).grid(
-            row=0, column=5, padx=3, sticky="ew")
-        row["mobs"].grid(row=0, column=6, padx=3, sticky="ew")
-        sync_mobs()
-        ctk.CTkButton(f, text="✕", width=cw[7], height=28, fg_color="transparent", hover_color="#5a2a3a",
-                      text_color=RED, command=lambda: self._remove_skill_row(row)).grid(row=0, column=7, padx=3)
+        row["cooldown"].grid(row=0, column=4, padx=4, sticky="ew")
         self.skill_rows.append(row)
         self._renumber_skills()
 
@@ -945,12 +1273,14 @@ class App(ctk.CTk):
             self.skill_rows.clear()
             for s in self.cfg["skills"]:
                 self._add_skill_row(s)
+            self._fill_skill_rows()
         if hasattr(self, "buff_frame"):
             for r in list(self.buff_rows):
                 r["frame"].destroy()
             self.buff_rows.clear()
             for b in self.cfg["buffs"]:
                 self._add_buff_row(b)
+            self._fill_buff_rows()
 
     def _renumber_skills(self):
         for i, r in enumerate(self.skill_rows, 1):
@@ -996,7 +1326,7 @@ class App(ctk.CTk):
                         "(ikon 50% / 30% di kanan bawah) — pakai angka yang berbeda supaya tidak minum dobel.")
 
     # ----- Statistik: kesiapan kalibrasi + grafik sesi + ringkasan angka -----
-    _CAL_ITEMS = [("hp", "Bar HP"), ("mp", "Bar MP"), ("target", "Bar HP monster"),
+    _CAL_ITEMS = [("hp", "Bar HP"), ("mp", "Bar MP"), ("exp", "Bar EXP"), ("target", "Bar HP monster"),
                   ("hotbar", "Skill bar terdeteksi"), ("buff", "Ikon buff dipelajari")]
     # colour None = use the current theme's TEXT colour (resolved at build time, not frozen at import)
     _STAT2_ITEMS = [("kills", "KILL", GOLD), ("deaths", "MATI", RED), ("captcha", "CAPTCHA", "#ff6fd0"),
@@ -1070,6 +1400,7 @@ class App(ctk.CTk):
         regions = getattr(bot, "regions", {}) if bot else {}
         tpl = getattr(bot, "_buff_tpl", {}) if bot else {}
         state = {"hp": bool(regions.get("hp_bar")), "mp": bool(regions.get("mp_bar")),
+                 "exp": bool(regions.get("exp_bar")),
                  "target": bool(regions.get("target_bar")),
                  "hotbar": bool((self.cfg.get("skills") or []) or (self.cfg.get("buffs") or [])),
                  "buff": bool(tpl)}
@@ -1110,32 +1441,61 @@ class App(ctk.CTk):
 
     # Pengaturan: a small menu of sections on top, one short page each (no long scrolling)
     _SECTIONS = ("Berburu", "Area", "Hindari", "Captcha", "Akun", "Tampilan")
+    PROFILE_SECTIONS = ("Berburu", "Area", "Hindari")       # this character only
+    GENERAL_SECTIONS = ("Captcha", "Akun", "Tampilan")      # all profiles (pengaturan-umum.yaml / accounts.yaml)
 
-    def _build_general_tab(self, tab):
+    def _build_general_tab(self, tab, sections=None):
+        """The settings sections (all of them, or only `sections`: VS Code layout builds the profile ones and the
+        general ones in two separate views)."""
+        sections = tuple(sections or self._SECTIONS)
         t = self.cfg["targeting"]
-        self.gen = {}
-        self._sec_var = ctk.StringVar(value=self._SECTIONS[0])
+        if not hasattr(self, "gen"):
+            self.gen = {}
+        sec_var = ctk.StringVar(value=sections[0])
         pages = {}
 
         def show(name):
             for f in pages.values():
                 f.pack_forget()
             pages[name].pack(fill="both", expand=True)
-        self._show_section = show
-        ctk.CTkSegmentedButton(tab, values=list(self._SECTIONS), variable=self._sec_var, command=show,
+        for name in sections:                   # _open_section("Akun") -> right view + right sub-page
+            self.__dict__.setdefault("_sections", {})[name] = (sec_var, show)
+        ctk.CTkSegmentedButton(tab, values=list(sections), variable=sec_var, command=show,
                                font=F(12, "bold"), height=28, selected_color=ACCENT,
                                selected_hover_color=ACCENT_HOVER, unselected_color=SURFACE2,
                                unselected_hover_color=BORDER, text_color=TEXT).pack(fill="x", padx=2, pady=(2, 8))
         body = ctk.CTkFrame(tab, fg_color="transparent")
         body.pack(fill="both", expand=True)
-        for name in self._SECTIONS:
+        for name in sections:
             if name == "Akun":
                 pages[name] = ctk.CTkScrollableFrame(body, fg_color="transparent")
             else:
                 pages[name] = ctk.CTkFrame(body, fg_color="transparent")
 
-        # --- Berburu ---
-        pg = pages["Berburu"]
+        if "Berburu" in pages:
+            self._build_sec_hunt(pages["Berburu"], t)
+        if "Area" in pages:
+            self._build_sec_area(pages["Area"])
+        if "Hindari" in pages:
+            self._build_avoid(pages["Hindari"])
+        if "Captcha" in pages:
+            self._build_captcha(pages["Captcha"])
+        if "Akun" in pages:
+            self._build_accounts(pages["Akun"])
+            self._autohide_sb(pages["Akun"])
+        if "Tampilan" in pages:
+            self._build_sec_view(pages["Tampilan"])
+        show(sections[0])
+
+    def _open_section(self, name):
+        """Show a settings sub-page (e.g. "Akun"), switching to its view first in the VS Code layout."""
+        if getattr(self, "_act_btns", None):
+            self._show_view("set" if name in self.PROFILE_SECTIONS else "umum")
+        var, show = self._sections[name]
+        var.set(name)
+        show(name)
+
+    def _build_sec_hunt(self, pg, t):
         self._row(pg, "Tombol pilih monster", "target_key", t.get("target_key", "tab"))
         self._row(pg, "Lepas target setelah (detik)", "max_time_per_target", t.get("max_time_per_target", 25))
         self._row(pg, "Jalan-jalan setelah gagal cari (kali)", "roam_after_failures", t.get("roam_after_failures", 3))
@@ -1156,8 +1516,8 @@ class App(ctk.CTk):
                                height=26).pack(side="right")
         self._note(pg, "Safe zone: klik Safe zone + Yes, tunggu HP & MP penuh, pasang buff, lalu jalan balik ke titik berburu.")
 
-        # --- Area ---
-        pg = pages["Area"]
+
+    def _build_sec_area(self, pg):
         ac = self.cfg.get("hunt_area") or {}
         self.area_on = ctk.BooleanVar(value=ac.get("enabled", True))
         self._switch(pg, "Berburu di sekitar titik awal saja", self.area_on)
@@ -1189,18 +1549,8 @@ class App(ctk.CTk):
                        "kanan bawah (kiri tombol-tombol menu). Tidak dilakukan saat baru kena pukul / world map "
                        "terbuka.")
 
-        # --- Hindari ---
-        self._build_avoid(pages["Hindari"])
 
-        # --- Captcha ---
-        self._build_captcha(pages["Captcha"])
-
-        # --- Akun ---
-        self._build_accounts(pages["Akun"])
-        self._autohide_sb(pages["Akun"])
-
-        # --- Tampilan ---
-        pg = pages["Tampilan"]
+    def _build_sec_view(self, pg):
         self.mode_var = ctk.StringVar(value=next(k for k, v in MODES.items() if v == self.cfg.get("mode", "browser")))
         ctk.CTkLabel(pg, text="Cara buka game", font=F(12)).pack(anchor="w", padx=6, pady=(2, 4))
         ctk.CTkSegmentedButton(pg, values=list(MODES), variable=self.mode_var, font=F(12, "bold"), height=28,
@@ -1231,12 +1581,17 @@ class App(ctk.CTk):
                                height=26, command=self._apply_scale).pack(side="right")
         self.annotate_var = ctk.BooleanVar(value=bool((self.cfg.get("ui") or {}).get("annotate", False)))
         self._switch(pg, "Tandai area di preview (bar HP/MP, target, posisi karakter)", self.annotate_var)
+        ctk.CTkButton(pg, text="🔎  Inspektur area baca (info + kalibrasi manual)", height=34, corner_radius=10,
+                      fg_color=SURFACE2, hover_color=BORDER, border_width=1, border_color=BORDER,
+                      font=F(12, "bold"), command=self.open_inspector).pack(fill="x", padx=6, pady=(8, 2))
+        self._note(pg, "Overlay menutupi layar game untuk melihat bagian layar mana yang bot pakai mengolah data. "
+                       "Mode Info: arahkan kursor ke kotak untuk keterangannya. Mode Kalibrasi manual: seret kotak "
+                       "HP/MP/EXP/target & titik karakter, lalu Simpan. (Game harus tampil di dalam aplikasi.)")
         self._row(pg, "Tutup aplikasi kalau tidak berburu (menit, 0 = mati)", "auto_close_minutes",
                   (self.cfg.get("ui") or {}).get("auto_close_minutes", 15))
         self._note(pg, "Ganti mode / tampilan: Simpan, tutup aplikasi, lalu buka lagi. Tutup otomatis: tidak ada "
                        "kill/EXP (mati, putus koneksi, macet) dan jendela ini tidak disentuh (mouse/klik/keyboard).")
         self._update_mode_info()
-        show(self._SECTIONS[0])
 
     # ----- captcha ("Verify Captcha" window, read by Windows OCR) -----
     def _build_captcha(self, pg):
@@ -1244,7 +1599,7 @@ class App(ctk.CTk):
         self.captcha_on = ctk.BooleanVar(value=cc.get("enabled", True))
         self._switch(pg, "Jawab captcha otomatis", self.captcha_on)
         self.captcha_notify = ctk.BooleanVar(value=cc.get("notify", True))
-        self._switch(pg, "Notifikasi Windows (captcha muncul + hasil benar/salah) & buka jendela ini", self.captcha_notify)
+        self._switch(pg, "Notifikasi Windows saat captcha (+ buka jendela ini)", self.captcha_notify)
         self._row(pg, "Maks. coba per captcha (kali)", "captcha_max_tries", cc.get("max_tries", 3))
         ctk.CTkButton(pg, text="📑  Lihat log captcha (Excel)", height=30, corner_radius=8, font=F(12, "bold"),
                       fg_color=SURFACE2, hover_color=ACCENT, border_width=1, border_color=BORDER,
@@ -1319,6 +1674,28 @@ class App(ctk.CTk):
         self._avoid_imgs = []
         self._avoid_redraw()
 
+        # --- koreksi nama monster (OCR kadang salah baca font tertentu) ---
+        ctk.CTkFrame(pg, height=1, fg_color=BORDER).pack(fill="x", padx=8, pady=(12, 8))
+        ctk.CTkLabel(pg, text="Betulkan nama monster", anchor="w", font=F(13, "bold")).pack(fill="x", padx=6)
+        ntop = ctk.CTkFrame(pg, fg_color="transparent")
+        ntop.pack(fill="x", padx=4, pady=(4, 4))
+        ctk.CTkButton(ntop, text="✎ Betulkan nama monster yang ditarget", height=28, corner_radius=8,
+                      font=F(11, "bold"), command=self._name_fix_prompt).pack(side="left")
+        ctk.CTkButton(ntop, text="Hapus semua", height=28, width=96, corner_radius=8, font=F(11, "bold"),
+                      fg_color=SURFACE2, hover_color="#5a2a3a", border_width=1, border_color=BORDER,
+                      text_color=RED, command=self._name_clear).pack(side="right")
+        self.name_count = ctk.CTkLabel(pg, text="", anchor="w", font=F(11), text_color=MUTED)
+        self.name_count.pack(fill="x", padx=8)
+        self.name_frame = ctk.CTkScrollableFrame(pg, fg_color="transparent", height=120)
+        self.name_frame.pack(fill="both", expand=True, padx=2)
+        self._note(pg, "Kalau nama monster salah dibaca (mis. 'Bloody Queen' jadi 'BlcxxiyQueen'), klik / Tab "
+                       "monsternya di game, tekan tombol di atas, lalu ketik nama yang benar. Nama diikat ke "
+                       "gambar namanya (kiri), jadi monster itu selalu tampil benar tanpa mengganggu monster "
+                       "lain. Berlaku untuk semua karakter & semua map.")
+        self._name_ver = None
+        self._name_imgs = []
+        self._name_redraw()
+
     def _avoid_redraw(self):
         self._avoid_ver = avoid.store.version
         for c in self.avoid_frame.winfo_children():
@@ -1355,6 +1732,48 @@ class App(ctk.CTk):
             avoid.store.clear()
             self._avoid_redraw()
 
+    def _name_fix_prompt(self):
+        from tkinter import simpledialog
+        name = simpledialog.askstring(
+            "Betulkan nama monster",
+            "Target dulu monsternya di game, lalu ketik nama yang benar:", parent=self)
+        if name and name.strip():
+            self.worker.send("name_fix", name.strip())
+
+    def _name_redraw(self):
+        self._name_ver = avoid.names.version
+        for c in self.name_frame.winfo_children():
+            c.destroy()
+        self._name_imgs = []
+        items = avoid.names.snapshot()
+        self.name_count.configure(text=f"{len(items)} nama dibetulkan (semua karakter & semua map)" if items else
+                                  "Belum ada koreksi nama.")
+        for e in reversed(items):                       # newest on top
+            row = ctk.CTkFrame(self.name_frame, fg_color=SURFACE2, corner_radius=8)
+            row.pack(fill="x", pady=2)
+            img = e["img"]
+            ci = ctk.CTkImage(Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)),
+                              size=(img.shape[1], img.shape[0]))
+            self._name_imgs.append(ci)
+            ctk.CTkLabel(row, text="", image=ci).grid(row=0, column=0, padx=(6, 8), pady=4, sticky="w")
+            label = ("Lv %s  %s" % (e["level"], e["name"])).replace("Lv   ", "").strip() or e["name"]
+            ctk.CTkLabel(row, text=label, font=F(12, "bold"), text_color=TEXT, anchor="w").grid(
+                row=0, column=1, sticky="w")
+            ctk.CTkButton(row, text="✕", width=30, height=26, fg_color="transparent", hover_color="#5a2a3a",
+                          text_color=RED, command=lambda eid=e["id"]: self._name_remove(eid)).grid(
+                row=0, column=2, padx=6)
+            row.grid_columnconfigure(1, weight=1)
+
+    def _name_remove(self, eid):
+        avoid.names.remove(eid)
+        self._name_redraw()
+
+    def _name_clear(self):
+        if avoid.names.snapshot_count() and messagebox.askyesno(
+                "Luna Hunting Bot", "Hapus semua koreksi nama monster? (berlaku untuk semua karakter)", parent=self):
+            avoid.names.clear()
+            self._name_redraw()
+
     def _row(self, parent, label, key, val):
         """One setting: label on the left, a small box on the right."""
         f = ctk.CTkFrame(parent, fg_color="transparent")
@@ -1388,74 +1807,94 @@ class App(ctk.CTk):
         ctk.CTkLabel(parent, text=text, wraplength=self._wrap - 30, justify="left", font=F(11),
                      text_color=MUTED).pack(anchor="w", padx=6, pady=(6, 2))
 
-    # ----- accounts (auto login) -----
-    # (title, minsize, weight) — USERNAME/PASSWORD/SERVER stretch to fill the row (no empty gap on the right),
-    # SERVER/KAR/CH kept wide enough that the dropdown value + arrow never clips. The grip ⠿ turns gold for
-    # the account this window logs in with (no separate # column).
-    _ACC_COLS = (("⠿", 22, 0), ("USERNAME", 92, 3), ("PASSWORD", 74, 2),
-                 ("SERVER", 78, 1), ("KAR.", 50, 0), ("CH.", 50, 0), ("", 28, 0))
+    # ----- accounts (auto login): one card per account -----
+    SERVERS = ["1 SG", "2 ID", "3 TH"]
+    CHANNELS = ["1", "2", "3 War Zone"]
 
     def _build_accounts(self, parent):
         data = accounts.load()
-        box = ctk.CTkFrame(parent, corner_radius=10, border_width=1)
-        box.pack(fill="x", padx=4, pady=(4, 10))
-        ctk.CTkLabel(box, text="AKUN  ·  LOGIN OTOMATIS", font=F(10, "bold"), text_color=GOLD).pack(
-            anchor="w", padx=10, pady=(8, 0))
+        top = ctk.CTkFrame(parent, fg_color="transparent")
+        top.pack(fill="x", padx=4, pady=(2, 2))
         self.auto_login_var = ctk.BooleanVar(value=data["auto_login"])
-        ctk.CTkSwitch(box, text="Saat Buka Game: login, pilih server, karakter & channel sendiri",
-                      variable=self.auto_login_var, font=F(12)).pack(anchor="w", padx=10, pady=(6, 2))
-        self._hint(box, "Gagang ⠿ kuning = akun jendela ini.  KAR. = karakter ke- dari kiri.  CH. 3 = War Zone.  "
-                        "Seret gagang ⠿ untuk ubah urutan, lalu Simpan. Pengaturan bot ikut "
-                        "karakternya, bukan urutan baris.  Password terenkripsi.").pack(anchor="w", padx=10, pady=(0, 6))
-        box.winfo_children()[-1].configure(wraplength=self._wrap - 60, font=F(11))
-        head = ctk.CTkFrame(box, fg_color="transparent")
-        head.pack(fill="x", padx=8)
-        self._config_cols(head, self._ACC_COLS)
-        for i, (t, w, _) in enumerate(self._ACC_COLS):
-            ctk.CTkLabel(head, text=t, font=F(9, "bold"), text_color=MUTED).grid(row=0, column=i, padx=2, sticky="ew")
-        self.acc_box = ctk.CTkFrame(box, fg_color="transparent")
-        self.acc_box.pack(fill="x", padx=8)
+        ctk.CTkSwitch(top, text="Login otomatis saat Buka Game (server, karakter & channel)",
+                      variable=self.auto_login_var, font=F(12), switch_width=34, switch_height=18).pack(anchor="w")
+        self._note(top, "Kartu bertanda JENDELA INI = akun yang dipakai jendela ini. Seret ⠿ untuk ubah urutan, "
+                        "lalu Simpan. Pengaturan bot ikut karakternya. Password disimpan terenkripsi.")
+        self.acc_box = ctk.CTkFrame(parent, fg_color="transparent")
+        self.acc_box.pack(fill="x", padx=4)
         self.acc_rows = []
         for a in data["accounts"]:
             self._add_account_row(a)
         if not self.acc_rows:
             self._add_account_row(None)
-        btns = ctk.CTkFrame(box, fg_color="transparent")
-        btns.pack(fill="x", padx=10, pady=(6, 10))
+        btns = ctk.CTkFrame(parent, fg_color="transparent")
+        btns.pack(fill="x", padx=4, pady=(6, 8))
         small = dict(height=30, corner_radius=8, font=F(12, "bold"), fg_color=SURFACE2, hover_color=ACCENT,
                      border_width=1, border_color=BORDER)
         ctk.CTkButton(btns, text="+  Tambah akun", command=lambda: self._add_account_row(None), **small).pack(
             side="left")
-        ctk.CTkButton(btns, text="Login sekarang", command=self._login_now, **small).pack(side="right")
+        ctk.CTkButton(btns, text="🔑  Login sekarang", command=self._login_now, **small).pack(side="right")
+
+    def _acc_field(self, card, col, label, widget_fn, colspan=1):
+        """A small label over an input, in the card's grid."""
+        cell = ctk.CTkFrame(card, fg_color="transparent")
+        cell.grid(row=self._acc_grid_row, column=col, columnspan=colspan, sticky="ew", padx=4, pady=(0, 6))
+        ctk.CTkLabel(cell, text=label, font=F(9, "bold"), text_color=MUTED, height=14, anchor="w").pack(
+            fill="x", padx=2)
+        w = widget_fn(cell)
+        w.pack(fill="x")
+        return w
 
     def _add_account_row(self, a):
         a = a or {"username": "", "password": "", "server": 1, "character": 1, "channel": 1}
-        row = ctk.CTkFrame(self.acc_box, fg_color="transparent")
-        row.pack(fill="x", pady=2)
-        self._config_cols(row, self._ACC_COLS)
-        widths = [ms for _, ms, _ in self._ACC_COLS]
-        grip = ctk.CTkLabel(row, text="⠿", width=widths[0], font=F(14, "bold"), text_color=MUTED, cursor="hand2")
-        grip.grid(row=0, column=0, padx=2)
-        user = ctk.CTkEntry(row, width=widths[1], height=28, border_width=1, placeholder_text="username")
+        card = ctk.CTkFrame(self.acc_box, fg_color=SURFACE2, corner_radius=10, border_width=1, border_color=BORDER)
+        card.pack(fill="x", pady=4)
+        for c in range(3):
+            card.grid_columnconfigure(c, weight=1, uniform="acc")
+        # --- head: grip, number, name, "this window" badge, remove
+        head = ctk.CTkFrame(card, fg_color="transparent")
+        head.grid(row=0, column=0, columnspan=3, sticky="ew", padx=6, pady=(6, 2))
+        grip = ctk.CTkLabel(head, text="⠿", width=18, font=F(15, "bold"), text_color=MUTED, cursor="fleur")
+        grip.pack(side="left")
+        num = ctk.CTkLabel(head, text="", font=F(11, "bold"), text_color=MUTED)
+        num.pack(side="left", padx=(4, 6))
+        name = ctk.CTkLabel(head, text="", font=F(13, "bold"), text_color=TEXT)
+        name.pack(side="left")
+        badge = ctk.CTkLabel(head, text=" JENDELA INI ", font=F(9, "bold"), text_color=BG, fg_color=GOLD,
+                             corner_radius=6, height=18)
+        r = {"frame": card, "grip": grip, "num": num, "name": name, "badge": badge}
+        ctk.CTkButton(head, text="✕", width=26, height=24, fg_color="transparent", hover_color="#5a2a3a",
+                      text_color=RED, command=lambda: self._remove_account_row(r)).pack(side="right")
+        # --- login: username + password (with show / hide)
+        self._acc_grid_row = 1
+        user = self._acc_field(card, 0, "USERNAME", lambda p: ctk.CTkEntry(
+            p, height=28, border_width=1, placeholder_text="username"), colspan=2)
         user.insert(0, a["username"])
-        user.grid(row=0, column=1, padx=2, sticky="ew")
-        pw = ctk.CTkEntry(row, width=widths[2], height=28, border_width=1, show="•", placeholder_text="password")
+
+        def pw_box(p):
+            f = ctk.CTkFrame(p, fg_color="transparent")
+            e = ctk.CTkEntry(f, width=60, height=28, border_width=1, show="•", placeholder_text="password")
+            e.pack(side="left", fill="x", expand=True)
+            eye = ctk.CTkButton(f, text="👁", width=28, height=28, corner_radius=6, fg_color="transparent",
+                                hover_color=BORDER, text_color=MUTED, font=F(12))
+            eye.configure(command=lambda: e.configure(show="" if e.cget("show") else "•"))
+            eye.pack(side="left", padx=(2, 0))
+            f.entry = e
+            return f
+        pw = self._acc_field(card, 2, "PASSWORD", pw_box).entry
         pw.insert(0, a["password"])
-        pw.grid(row=0, column=2, padx=2, sticky="ew")
+        # --- where to log in
+        self._acc_grid_row = 2
         opt = dict(height=28, font=F(12, "bold"), dynamic_resizing=False)
-        server = ctk.CTkOptionMenu(row, width=widths[3], values=["1 SG", "2 ID", "3 TH"], **opt)
-        server.set(["1 SG", "2 ID", "3 TH"][a["server"] - 1])
-        server.grid(row=0, column=3, padx=2, sticky="ew")
-        char = ctk.CTkOptionMenu(row, width=widths[4], values=[str(i) for i in range(1, 6)], **opt)
+        server = self._acc_field(card, 0, "SERVER", lambda p: ctk.CTkOptionMenu(p, values=self.SERVERS, **opt))
+        server.set(self.SERVERS[a["server"] - 1])
+        char = self._acc_field(card, 1, "KARAKTER KE-", lambda p: ctk.CTkOptionMenu(
+            p, values=[str(i) for i in range(1, 6)], **opt))
         char.set(str(a["character"]))
-        char.grid(row=0, column=4, padx=2, sticky="ew")
-        chan = ctk.CTkOptionMenu(row, width=widths[5], values=["1", "2", "3"], **opt)
-        chan.set(str(a["channel"]))
-        chan.grid(row=0, column=5, padx=2, sticky="ew")
-        r = {"frame": row, "grip": grip, "user": user, "pw": pw, "server": server, "char": char,
-             "chan": chan}
-        ctk.CTkButton(row, text="✕", width=widths[6], height=28, fg_color="transparent", hover_color="#5a2a3a",
-                      text_color=RED, command=lambda: self._remove_account_row(r)).grid(row=0, column=6, padx=2)
+        chan = self._acc_field(card, 2, "CHANNEL", lambda p: ctk.CTkOptionMenu(p, values=self.CHANNELS, **opt))
+        chan.set(self.CHANNELS[min(3, max(1, int(a["channel"]))) - 1])
+        r.update(user=user, pw=pw, server=server, char=char, chan=chan)
+        user.bind("<KeyRelease>", lambda _e: self._number_account_rows(), add="+")
         grip.bind("<ButtonPress-1>", lambda e, rr=r: self._acc_drag_start(rr))
         grip.bind("<B1-Motion>", lambda e, rr=r: self._acc_drag_motion(rr, e))
         grip.bind("<ButtonRelease-1>", lambda e, rr=r: self._acc_drag_end(rr))
@@ -1469,7 +1908,7 @@ class App(ctk.CTk):
 
     # ----- drag & drop to reorder accounts (nomor = jendela #; saved with "Simpan Pengaturan") -----
     def _acc_drag_start(self, r):
-        r["frame"].configure(fg_color=SURFACE2)        # highlight the row being dragged
+        r["frame"].configure(fg_color=BORDER)          # highlight the card being dragged
 
     def _acc_drag_motion(self, r, e):
         y = e.y_root
@@ -1487,24 +1926,32 @@ class App(ctk.CTk):
             for row in self.acc_rows:
                 row["frame"].pack_forget()
             for row in self.acc_rows:
-                row["frame"].pack(fill="x", pady=2)
-                row["frame"].configure(fg_color=SURFACE2 if row is r else "transparent")
+                row["frame"].pack(fill="x", pady=4)
+                row["frame"].configure(fg_color=BORDER if row is r else SURFACE2)
             self._number_account_rows()
 
     def _acc_drag_end(self, r):
-        r["frame"].configure(fg_color="transparent")
+        r["frame"].configure(fg_color=SURFACE2)
 
     def _number_account_rows(self):
         own = (self.worker.account or {}).get("username")
-        for r in self.acc_rows:
-            mine = bool(own) and r["user"].get().strip() == own   # the account this window logs in with
+        for i, r in enumerate(self.acc_rows, 1):
+            name = r["user"].get().strip()
+            mine = bool(own) and name == own                  # the account this window logs in with
             r["grip"].configure(text_color=GOLD if mine else MUTED)
+            r["num"].configure(text=f"AKUN {i}")
+            r["name"].configure(text=name or "(akun baru)", text_color=TEXT if name else MUTED)
+            r["frame"].configure(border_color=GOLD if mine else BORDER, border_width=2 if mine else 1)
+            if mine:
+                r["badge"].pack(side="left", padx=(8, 0))
+            else:
+                r["badge"].pack_forget()
 
     def _collect_accounts(self):
         return {"auto_login": self.auto_login_var.get(),
                 "accounts": [{"username": r["user"].get().strip(), "password": r["pw"].get(),
                               "server": int(r["server"].get()[0]), "character": int(r["char"].get()),
-                              "channel": int(r["chan"].get())} for r in self.acc_rows]}
+                              "channel": int(r["chan"].get()[0])} for r in self.acc_rows]}
 
     def _login_now(self):
         accounts.save(self._collect_accounts())
@@ -1521,9 +1968,7 @@ class App(ctk.CTk):
     def collect_settings(self) -> dict:
         cfg = copy.deepcopy(self.cfg)
         cfg["skills"] = [{"enabled": r["enabled"].get(), "key": r["key"].get(),
-                          "cooldown": _num(r["cooldown"].get(), 1.0), "icon": r.get("icon", ""),
-                          "when": SKILL_WHEN.get(r["when"].get(), "any"),
-                          "mobs": int(min(20, max(1, _num(r["mobs"].get(), 2))))}
+                          "cooldown": _num(r["cooldown"].get(), 1.0), "icon": r.get("icon", "")}
                          for r in self.skill_rows]
         for kind, w in self.pot.items():
             cfg.setdefault("potions", {})[kind] = {
@@ -1559,7 +2004,7 @@ class App(ctk.CTk):
         cfg.setdefault("ui", {})["combined"] = self.combined_var.get()
         cfg["ui"]["auto_close_minutes"] = max(0.0, _num(self.gen["auto_close_minutes"].get(), 15))
         if getattr(self, "theme_var", None) is not None:
-            cfg["ui"]["theme"] = THEME_NAMES.get(self.theme_var.get(), "dark")
+            cfg["ui"]["theme"] = THEME_NAMES.get(self.theme_var.get(), DEFAULT_THEME)
         if getattr(self, "scale_var", None) is not None:
             cfg["ui"]["scale"] = self.scale_var.get()
         if getattr(self, "annotate_var", None) is not None:
@@ -1596,8 +2041,11 @@ class App(ctk.CTk):
         for line in (_diff_rows(self.cfg.get("skills") or [], new.get("skills") or [], "skill", SKILL_DIFF_FIELDS) +
                      _diff_rows(self.cfg.get("buffs") or [], new.get("buffs") or [], "buff", BUFF_DIFF_FIELDS)):
             log.info(line)
+        general_changed = config.global_part(new) != config.global_part(self.cfg)
         self.cfg = new
         config.save(new)
+        if general_changed:     # not on every Start: another window may have changed them since this one opened
+            config.save_global_settings(new)
         accounts.save(self._collect_accounts())
         self.worker.send("apply_config", copy.deepcopy(new), quiet)
         if mode_changed:
@@ -1696,16 +2144,20 @@ class App(ctk.CTk):
     def _watch_captcha(self, w, bot):
         """Captcha window just appeared: Windows notification + this window (and the game) to the front, so the
         player sees it while doing something else."""
-        is_open = bool(bot and getattr(bot, "captcha", None) and bot.captcha.open)
-        was, self._captcha_was = getattr(self, "_captcha_was", False), is_open
-        if not is_open or was:
+        # The bot counts each captcha window it finds (and sends the Windows notification itself, at once):
+        # watching the count instead of the open flag also catches a captcha answered between two refreshes.
+        cap = getattr(bot, "captcha", None) if bot else None
+        seen = getattr(cap, "seen", 0) if cap else 0
+        if cap is not getattr(self, "_captcha_obj", None):
+            self._captcha_obj, self._captcha_seen = cap, 0      # new bot: its count starts again
+        new = seen - getattr(self, "_captcha_seen", 0)
+        self._captcha_seen = seen
+        if new <= 0:
             return
-        self._captcha_count = getattr(self, "_captcha_count", 0) + 1   # session captcha counter (Statistik tab)
+        self._captcha_count = getattr(self, "_captcha_count", 0) + new  # session captcha counter (Statistik tab)
         if not (self.cfg.get("captcha") or {}).get("notify", True):
             return
         from lunabot import notify
-        acc = (w.account or {}).get("username") or "tanpa akun"
-        notify.toast("Captcha muncul!", f"Jendela #{w.slot} · {acc} — bot sedang menjawab; cek kalau gagal.")
         if self.combined:
             if self.game_hidden:
                 self.toggle_game()                  # show the game picture (it was covered)
@@ -1741,9 +2193,29 @@ class App(ctk.CTk):
         else:
             tag = None
         self.log_box.configure(state="normal")
-        self.log_box.insert("end", text + "\n", tag)
+        i = text.find("file:///")
+        if i >= 0:                              # a picture / folder link: clickable
+            self.log_box.insert("end", text[:i], tag)
+            self.log_box.insert("end", text[i:].split()[0], "link")
+            self.log_box.insert("end", text[i:][len(text[i:].split()[0]):] + "\n", tag)
+        else:
+            self.log_box.insert("end", text + "\n", tag)
         self.log_box.see("end")
         self.log_box.configure(state="disabled")
+
+    def _open_log_link(self, event):
+        """Click on a file:/// link in the Log tab: open that picture / folder."""
+        try:
+            tb = self.log_box._textbox
+            idx = tb.index(f"@{event.x},{event.y}")
+            rng = tb.tag_prevrange("link", idx + "+1c")
+            if not rng:
+                return
+            from urllib.parse import unquote, urlparse
+            path = unquote(urlparse(tb.get(*rng)).path).lstrip("/")
+            os.startfile(path)
+        except Exception as e:
+            logging.getLogger("lunabot").warning("Link tidak bisa dibuka: %s", e)
 
     def refresh(self):
         w = self.worker
@@ -1751,6 +2223,8 @@ class App(ctk.CTk):
             self._apply_detected_hotbar()               # calibration auto-filled skills/buffs from the skill bar
         if getattr(self, "_avoid_ver", None) is not None and self._avoid_ver != avoid.store.version:
             self._avoid_redraw()                        # the bot added a stuck monster
+        if getattr(self, "_name_ver", None) is not None and self._name_ver != avoid.names.version:
+            self._name_redraw()                         # a name was corrected (this or another window)
         while not self.log_q.empty():
             self._append_log(*self.log_q.get())
 
@@ -1792,6 +2266,7 @@ class App(ctk.CTk):
         self.stat_lbls["xph"].configure(text=f"{rate * 100:.2f}%" if rate else "-")
         self.stat_lbls["eta"].configure(text=_short_duration(eta) if eta else "-")
         self.stat_lbls["time"].configure(text=f"{el // 3600:02d}:{el % 3600 // 60:02d}:{el % 60:02d}")
+        self._update_status_bar(w, stats, el)
 
         # session chart + captcha count: reset when a new session starts (or stats were reset)
         if w.started_at != self._stat_epoch:
@@ -1957,6 +2432,14 @@ class App(ctk.CTk):
         if left <= 0:
             logging.getLogger("lunabot").warning("Aplikasi ditutup otomatis: %.0f menit tidak berburu & tidak "
                                                  "disentuh.", minutes)
+            try:
+                from lunabot import diag
+                fr = bot.last_frame if bot else None
+                age = (now - bot._preview_at) if bot and getattr(bot, "_preview_at", 0) else None
+                diag.save_close_shot(fr, f"{minutes:.0f} menit tanpa kill & tidak disentuh; "
+                                         f"{self._idle_reason(w, bot)}", age)
+            except Exception:
+                pass
             from lunabot import notify
             notify.toast("⛔ Game & aplikasi ditutup",
                          f"{self._who(w, bot)}\n{minutes:.0f} menit tanpa kill. Alasan: {self._idle_reason(w, bot)}.")
@@ -1971,22 +2454,35 @@ class App(ctk.CTk):
         # while paused it still shows for a while after something new (saved settings, marked spot, ...)
         fresh = bool(bot and bot.actions and time.time() - bot.actions[-1][0] < 12)
         if not (shown and (w.running or fresh) and bot and bot.actions) or self.game_hidden \
-                or self.state() == "iconic":
+                or self.state() == "iconic" or self._inspector_active():
             self.feed.hide()
+            self.feed_skill.hide()
             return
-        self.feed.set_lines([(_key_name(what), why, n) for _, what, why, n in list(bot.actions)])
+        self.feed.set_lines([(_key_name(what), why, n, t) for t, what, why, n in list(bot.actions)])
         self.feed.update_idletasks()
         gx, gy = self.game_host.winfo_rootx(), self.game_host.winfo_rooty()
         gw, gh = self.game_host.winfo_width(), self.game_host.winfo_height()
         x = gx + gw - self.feed.winfo_reqwidth() - 14
         y = gy + gh // 2 - self.feed.winfo_reqheight() // 2
         self.feed.place_at(x, y)
+        # overlay TERPISAH pemantau skill, tepat di bawah daftar aksi (rata-atas, jadi menempel di bawahnya)
+        mon = getattr(bot, "skill_mon", None)
+        sacts = list(mon.actions) if mon else []
+        if w.running and sacts:
+            self.feed_skill.set_lines([(str(num), text, n, t) for t, num, text, n in sacts])
+            self.feed_skill.update_idletasks()
+            sx = gx + gw - self.feed_skill.winfo_reqwidth() - 14
+            sy = y + self.feed.winfo_reqheight() + 18    # jarak dari feed atas (biar jelas terpisah)
+            self.feed_skill.place_at(sx, sy)
+        else:
+            self.feed_skill.hide()
 
     def _update_status(self, w, shown):
         """Player moves the mouse over the game -> camera turns wait until the mouse was still 1 minute. A small
         see-through badge above the action list: bot active, camera turns active / paused with a countdown."""
         bot = w.bot
-        if not (shown and w.running and bot) or self.game_hidden or self.state() == "iconic":
+        if not (shown and w.running and bot) or self.game_hidden or self.state() == "iconic" \
+                or self._inspector_active():
             self.status_badge.hide()
             return
         from lunabot.bot import CAMERA_HOLD
@@ -2040,7 +2536,7 @@ class App(ctk.CTk):
         turned on 'Tandai area di preview'. Hidden while the game picture is hidden or minimized."""
         bot = w.bot
         on = (self._annotate_on() and shown and bot is not None and bot.last_frame is not None
-              and not self.game_hidden and self.state() != "iconic")
+              and not self.game_hidden and self.state() != "iconic" and not self._inspector_active())
         if not on:
             self.annot_overlay.hide()
             return
@@ -2085,7 +2581,8 @@ class App(ctk.CTk):
         fr = bot.last_frame if bot else None
         # map_watch keeps last_frame fresh on the bot thread (every ~0.1 s) even during the bot's own waits, so
         # the detect below always runs on an up-to-date picture; the circle appears / clears fast.
-        watch = bool(shown and w.running and bot and bot.home) and not self.game_hidden and self.state() != "iconic"
+        watch = bool(shown and w.running and bot and bot.home) and not self.game_hidden \
+            and self.state() != "iconic" and not self._inspector_active()
         if bot is not None:
             bot.map_watch = watch
         if not watch or fr is None:
@@ -2102,6 +2599,10 @@ class App(ctk.CTk):
                 info = bot.detect_map(fr)
                 if info:
                     bot._add_overlay_geometry(fr, info)
+                    if not info.get("home_px"):
+                        self._overlay_why(info.get("why") or "?")
+                elif bot._map_open(fr):
+                    self._overlay_why("peta terbuka tapi tab 'Peta' tidak dikenali (tab lain aktif?)")
                 self._ov_fr, self._ov_info = fr, info
             if not info or not info.get("canvas") or not (info.get("home_px") or info.get("scanning")):
                 self.map_overlay.hide()
@@ -2131,10 +2632,20 @@ class App(ctk.CTk):
                 self.map_radar.show(ox, oy, ow, oh, (px - cx) * sx, (py - cy) * sy)
                 self.map_overlay.hide()
                 self.map_center.hide()
-        except Exception:
+        except Exception as e:
+            self._overlay_why("error: %s" % e)
             self.map_overlay.hide()
             self.map_center.hide()
             self.map_radar.hide()
+
+    def _overlay_why(self, why):
+        """Why the hunting-radius ring is not drawn on the open map: into the log / activity record (at most every
+        15 s), so a ring that goes missing in the real game can be traced afterwards."""
+        now = time.time()
+        if now < getattr(self, "_ov_why_at", 0.0) and why == getattr(self, "_ov_why_last", None):
+            return
+        self._ov_why_at, self._ov_why_last = now + 15, why
+        logging.getLogger("lunabot").info("Overlay peta: lingkaran radius tidak digambar -> %s", why)
 
     def _update_buttons(self, w, bot, stats):
         """Each button is usable only when what it does makes sense now (game open, in a map, calibrated)."""
@@ -2165,7 +2676,7 @@ class App(ctk.CTk):
             # also before the map check sees the map: calibrating says so itself when no HP bar is there,
             # and a calibrated window counts as "in a map" from its own bars (no dead end)
             "cal": opened and not w.running and not busy,
-            "vis": (embedded if self.combined else opened, "Tampilkan" if hidden else "Sembunyikan"),
+            "vis": (embedded if self.combined else opened, "Tampilkan" if hidden else "Sembunyi"),
             "reset": opened,
         }
         if states == getattr(self, "_btn_states", None):
@@ -2173,6 +2684,10 @@ class App(ctk.CTk):
         self._btn_states = states
         text, on, color, hover = main
         self.btn_main.configure(text=text, state="normal" if on else "disabled", fg_color=color, hover_color=hover)
+        if hasattr(self, "sb_main"):                # same action in the status bar, short text
+            short = "❚❚  Pause" if w.running else ("✕  Batal login" if w.autologin else "▶  Mulai")
+            self.sb_main.configure(text=short, state="normal" if on else "disabled",
+                                   fg_color=color if on else SB_BTN, hover_color=hover if on else SB_BTN)
         self.btn_open.configure(state="normal" if states["open"] else "disabled",
                                 image=self._ic_open[0 if states["open"] else 1])
         self.btn_cal.configure(state="normal" if states["cal"] else "disabled",
@@ -2251,6 +2766,197 @@ class App(ctk.CTk):
             self._preview_img = ctk.CTkImage(light_image=img, dark_image=img, size=(pw, ph))
             self.preview.configure(image=self._preview_img, text="")
         self.after(80, self.refresh_preview)
+
+    # ---------- inspektur area baca (per kelompok: Vitals / Skill & Buff / Peta / Berburu) ----------
+    INSPECT_GROUPS = (("vitals", "❤ Vitals"), ("skill", "✦ Skill & Buff"),
+                      ("peta", "🗺 Peta"), ("berburu", "⚔ Berburu"))
+
+    def _inspect_spec(self, bot, fw, fh):
+        """Daftar region (piksel FRAME) yang bot pakai mengolah data. Tiap kotak punya 'group' supaya inspektur
+        bisa menampilkannya per-kelompok (biar tidak tumpang tindih). 'region_key' = kunci di calibration.regions,
+        'skill_key' = tombol skill (disimpan ke hotbar), 'editable' = bisa digeser di mode Kalibrasi."""
+        regs = getattr(bot, "regions", {}) or {}
+        out = []
+
+        def rect(group, key, region_key, x, y, w, h, label, color, desc, editable):
+            out.append(dict(group=group, key=key, region_key=region_key, shape="rect", x=float(x), y=float(y),
+                            w=float(w), h=float(h), label=label, color=color, desc=desc, editable=editable))
+
+        # ---- VITALS: bar HP/MP/EXP, bar HP monster, titik karakter ----
+        for rk, label, color, desc in (
+            ("hp_bar", "BAR HP", "#ff5a5a",
+             "BAR HP\nDiambil: persen isi bar (warna merah) + angka HP cur/max (OCR teks di bar)."),
+            ("mp_bar", "BAR MP", "#5ab0ff",
+             "BAR MP\nDiambil: persen isi bar (warna biru) + angka MP cur/max (OCR teks di bar)."),
+            ("exp_bar", "BAR EXP", "#ffd23d",
+             "BAR EXP\nDiambil: persen EXP (teks persen di dekat bar)."),
+            ("target_bar", "BAR HP MONSTER", "#3dff57",
+             "BAR HP MONSTER (target)\nDiambil: ada/tidaknya target terkunci + persen HP monster\n"
+             "(turun = sedang kena serang)."),
+        ):
+            r = regs.get(rk)
+            if r and len(r) >= 4:
+                x, y, w, h = r[:4]
+                rect("vitals", rk, rk, x, y, w, h, label, color, desc, True)
+        char = getattr(bot, "char", None)
+        if char and len(char) >= 2:
+            out.append(dict(group="vitals", key="char", region_key=None, shape="cross",
+                            x=float(char[0]), y=float(char[1]), label="TITIK KARAKTER", color="#ffe100",
+                            desc="TITIK KARAKTER (pusat layar)\nAcuan jarak ke monster & radius area berburu.\n"
+                                 "(bisa digeser di mode Kalibrasi)", editable=True))
+
+        # ---- SKILL & BUFF: area hotbar (tempat gambar skill/buff diambil), slot skill, baris buff status ----
+        try:
+            panel = bot._hotbar_panel(bot.last_frame)      # read-only (cv2 saja): (xl, xr, top, bot)
+        except Exception:
+            panel = None
+        if panel:
+            xl, xr, ptop, pbot = panel
+            rect("skill", "hotbar", None, xl, ptop, xr - xl, pbot - ptop, "AREA HOTBAR (SKILL & BUFF)", "#ffb14d",
+                 "AREA HOTBAR\nDari sini bot MENGAMBIL GAMBAR tiap ikon skill & buff saat Kalibrasi\n"
+                 "(untuk mengisi daftar skill/buff & belajar ikonnya). Baris bawah = skill (1..0),\n"
+                 "baris atas (kalau terbuka) = buff (C+1..C+0).", False)
+
+        def skill_box(num, key, x, y, w, h, extra=""):
+            out.append(dict(group="skill", key="skill%d" % num, region_key=None, skill_key=key, shape="rect",
+                            x=float(x), y=float(y), w=float(w), h=float(h),
+                            label="SKILL %d" % num, color="#ff8a3d",
+                            desc="IKON SKILL %d\nKecerahan ikon dipantau untuk tahu kapan skill RELEASE & kapan\n"
+                                 "COOLDOWN selesai (panel Pantau Skill).\n"
+                                 "(bisa digeser/ubah ukuran di mode Kalibrasi — disimpan ke hotbar)%s"
+                                 % (num, extra), editable=True))
+
+        mon = getattr(bot, "skill_mon", None)
+        skills = getattr(bot, "skills", []) or []
+        skill_nums = getattr(bot, "skill_nums", []) or []
+        slots = getattr(mon, "slots", None) or {}
+        if slots:
+            num_key = {int(num): s.get("key") for s, num in zip(skills, skill_nums)}
+            for num, slot in sorted(slots.items()):
+                x, y, w, h = slot
+                skill_box(num, num_key.get(num), x, y, w, h)
+        elif skills:
+            n = len(skills)
+            sz = max(26, int(fw * 0.034)); gap = max(4, int(sz * 0.25))
+            x0 = max(4, (fw - (n * sz + (n - 1) * gap)) // 2); y0 = int(fh * 0.90) - sz
+            for i, (s, num) in enumerate(zip(skills, skill_nums)):
+                skill_box(int(num), s.get("key"), x0 + i * (sz + gap), y0, sz, sz,
+                          "\n⚠ Posisi default (hotbar belum dikalibrasi) — geser ke ikon skill lalu Simpan.")
+        try:
+            bb = bot._buff_bar(bot.last_frame)
+        except Exception:
+            bb = None
+        if bb:
+            (bx, by, bw, bh), _cell = bb
+            rect("skill", "buffbar", "buff_bar", bx, by, bw, bh, "BARIS BUFF AKTIF", "#5dff7e",
+                 "BARIS BUFF AKTIF (dekat HUD)\nDicek apakah ikon buff masih tampil (buff aktif) supaya tidak\n"
+                 "dipasang ulang saat start. (beda dari baris buff di hotbar.)\n"
+                 "(bisa digeser/ubah ukuran di mode Kalibrasi)", True)
+        else:
+            rect("skill", "buffbar", "buff_bar", int(fw * 0.20), int(fh * 0.06), int(fw * 0.26), int(fh * 0.07),
+                 "BARIS BUFF AKTIF", "#5dff7e",
+                 "BARIS BUFF AKTIF (dekat HUD)\nDicek apakah ikon buff masih tampil (buff aktif).\n"
+                 "⚠ Posisi default (belum terdeteksi) — geser ke baris ikon buff lalu Simpan.", True)
+
+        # ---- PETA: jangkar koordinat + deteksi peta dunia (W) terbuka ----
+        a = getattr(bot, "coord_anchor", None)
+        if a and len(a) >= 4:
+            x, y, w, h = a[:4]
+            rect("peta", "anchor", None, x, y, w, h, "JANGKAR KOORDINAT", "#b98bff",
+                 "JANGKAR KOORDINAT (tombol channel)\nKoordinat (x,y) karakter dibaca DI KANAN kotak ini;\n"
+                 "nama & sinyal map dibaca DI ATASnya. (otomatis)", False)
+        cx, cy = fw // 2, fh // 2
+        rect("peta", "mapopen", None, cx + 150, max(0, cy - 200), min(fw, cx + 375) - (cx + 150),
+             min(fh, cy + 280) - max(0, cy - 200), "DETEKSI PETA TERBUKA", "#7fd0ff",
+             "DETEKSI PETA DUNIA TERBUKA (tombol W)\nBot menekan W (keyboard) untuk buka/tutup peta dunia.\n"
+             "Peta dianggap TERBUKA jika panel info biru-gelap muncul di sini (plus garis judul di atas).\n"
+             "Dipakai agar klik jalan tidak ketelan dialog peta. (otomatis)", False)
+
+        # ---- BERBURU: area pindai monster + area putar kamera ----
+        rect("berburu", "scan", None, 2, 2, fw - 4, fh - 4, "AREA PINDAI MONSTER", "#8a9a6a",
+             "AREA PINDAI MONSTER\nSeluruh layar dipindai warna monster (monster_colors) untuk mendeteksi &\n"
+             "menghitung monster. Area yang dikecualikan (exclude_regions) tidak dihitung.", False)
+        try:
+            from lunabot.bot import CAMERA_FROM
+            fx0, fx1, fy0, fy1 = CAMERA_FROM
+            rect("berburu", "camera", None, fw - fx0, fh - fy0, fx0 - fx1, fy0 - fy1, "AREA PUTAR KAMERA", "#2ff5d2",
+                 "AREA PUTAR KAMERA\nDi tanah kanan-bawah ini bot menahan klik-kanan lalu geser mouse\n"
+                 "untuk memutar kamera (acak).", False)
+        except Exception:
+            pass
+        return out
+
+    def _inspector_active(self):
+        ins = getattr(self, "inspector", None)
+        return bool(ins and getattr(ins, "active", False))
+
+    def open_inspector(self):
+        w = self.worker
+        bot = getattr(w, "bot", None)
+        logg = logging.getLogger("lunabot")
+        if not getattr(self, "combined", False) or self.game_hidden:
+            logg.warning("Inspektur: game harus tampil di dalam aplikasi (Setelan → Tampilan).")
+            return
+        if bot is None or bot.last_frame is None:
+            logg.warning("Inspektur: buka game & klik Kalibrasi dulu.")
+            return
+        fr = bot.last_frame
+        fh, fw = fr.shape[:2]
+        gx, gy = self.game_host.winfo_rootx(), self.game_host.winfo_rooty()
+        gw, gh = self.game_host.winfo_width(), self.game_host.winfo_height()
+        if min(fw, fh, gw, gh) <= 0:
+            return
+        sx, sy = gw / fw, gh / fh
+        boxes = []
+        for s in self._inspect_spec(bot, fw, fh):
+            b = dict(s)
+            if s["shape"] == "cross":
+                b["x"], b["y"] = s["x"] * sx, s["y"] * sy
+            else:
+                b["x"], b["y"], b["w"], b["h"] = s["x"] * sx, s["y"] * sy, s["w"] * sx, s["h"] * sy
+            boxes.append(b)
+        self.inspector.open(gx, gy, gw, gh, boxes, (sx, sy))
+
+    def _save_inspector(self, boxes):
+        """Mode kalibrasi manual: tulis posisi kotak (yang editable) kembali ke calibration, simpan & terapkan."""
+        w = self.worker
+        bot = getattr(w, "bot", None)
+        if bot is None or w.io is None:
+            return False
+        sx, sy = self.inspector.scale
+        new = copy.deepcopy(w.cfg)
+        cal = new.setdefault("calibration", {}).setdefault(w.io.kind, {})
+        regs = cal.setdefault("regions", {})
+        hotbar = cal.setdefault("hotbar", {})
+        hb_skills = hotbar.setdefault("skills", [])
+        for b in boxes:
+            if not b.get("editable"):
+                continue
+            if b["shape"] == "cross":
+                # the box is in this window's pixels; the shared calibration uses the calibration's screen size
+                cal["character_pos"] = bot.to_cal_point([int(round(b["x"] / sx)), int(round(b["y"] / sy))])
+            elif b.get("skill_key") is not None:        # kotak ikon skill -> simpan ke hotbar (per tombol)
+                slot = [int(round(b["x"] / sx)), int(round(b["y"] / sy)),
+                        int(round(b["w"] / sx)), int(round(b["h"] / sy))]
+                key = str(b["skill_key"])
+                ent = next((e for e in hb_skills if str(e.get("key")) == key), None)
+                if ent is None:
+                    hb_skills.append({"key": b["skill_key"], "slot": slot})
+                else:
+                    ent["slot"] = slot
+            elif b.get("region_key"):
+                r = [int(round(b["x"] / sx)), int(round(b["y"] / sy)),
+                     int(round(b["w"] / sx)), int(round(b["h"] / sy))]
+                if b["region_key"] == "target_bar":     # centred on screen: undo this window's size shift
+                    r = bot.to_cal_space(r)
+                regs[b["region_key"]] = r
+        cal["game_px"] = True          # posisi diset manual di frame game -> jangan digeser ulang oleh relocate
+        self.cfg["calibration"] = new.get("calibration", self.cfg.get("calibration"))
+        config.save(new)
+        config.save_global_cal(w.io.kind, cal)          # kalibrasi global: dibagi ke semua window (saat start)
+        self.worker.send("apply_config", copy.deepcopy(new), True)
+        logging.getLogger("lunabot").info("Kalibrasi manual disimpan global (dipakai semua window).")
+        return True
 
     # ---------- cek & pasang update dari GitHub Releases ----------
     def _build_update_tab(self, tab):
@@ -2538,6 +3244,8 @@ class ActionFeed(tk.Toplevel):
     bot's screenshots (it is a window of the app, not part of the page). It sits right above its own app window
     only, so other programs over the app cover it."""
     LINES = 8
+    TOP_ALIGN = False                           # False: baris terbaru di bawah; True: blok rata-atas (feed di bawah)
+    HEADER = None                               # kalau diisi: judul di baris paling atas (menandai feed terpisah)
     KEY = "#010203"                             # this colour is see-through (the whole background)
     W, LINE_H = 560, 20
     FRAME_MS = 20                               # animation frame
@@ -2552,13 +3260,14 @@ class ActionFeed(tk.Toplevel):
         self.transient(app)
         self.configure(bg=self.KEY)
         self.attributes("-transparentcolor", self.KEY)
-        self.canvas = tk.Canvas(self, width=self.W, height=self.LINES * self.LINE_H + 6, bg=self.KEY,
-                                highlightthickness=0, bd=0)
+        self._hdr_rows = 1 if self.HEADER else 0        # satu baris ekstra di atas untuk judul (feed terpisah)
+        self.canvas = tk.Canvas(self, width=self.W, height=(self.LINES + self._hdr_rows) * self.LINE_H + 6,
+                                bg=self.KEY, highlightthickness=0, bd=0)
         self.canvas.pack()
         self.font = ("Segoe UI Semibold", 10)   # semibold: bright enough over the game, not as heavy as bold
         import tkinter.font as tkfont
         self._fontobj = tkfont.Font(family="Segoe UI Semibold", size=10)   # to measure text width (ellipsis)
-        self._lines = []                        # [(key, why, n)]
+        self._lines = []                        # [(key, why, n, time)]
         self._born = []                         # when each line appeared / last counted up
         self._slide = 0.0                       # lines still to slide up (animation)
         self._job = None
@@ -2583,8 +3292,8 @@ class ActionFeed(tk.Toplevel):
         if lines == self._lines:
             return
         old, now = self._lines, time.time()
-        ids = [(k, w) for k, w, _ in lines]
-        prev = [(k, w) for k, w, _ in old]
+        ids = [(ln[0], ln[1]) for ln in lines]
+        prev = [(ln[0], ln[1]) for ln in old]
         shift = len(lines)                      # how many lines are new (the rest moved up)
         for s in range(len(lines) + 1):
             keep = len(lines) - s
@@ -2619,15 +3328,18 @@ class ActionFeed(tk.Toplevel):
         c = self.canvas
         c.delete("all")
         lines, now = self._lines, time.time()
-        top = self.LINES - len(lines)           # newest line always at the bottom
-        bottom = self.LINES * self.LINE_H + 6
-        for i, (key, why, n) in enumerate(lines):
+        hdr = self._hdr_rows
+        if hdr:                                 # judul panel (feed terpisah): baris paling atas
+            self._draw_header(c)
+        top = hdr + (0 if self.TOP_ALIGN else self.LINES - len(lines))   # newest at bottom, or a top-aligned block
+        bottom = (self.LINES + hdr) * self.LINE_H + 6
+        for i, (key, why, n, *rest) in enumerate(lines):
             age = len(lines) - 1 - i
             y = 3 + (top + i + self._slide) * self.LINE_H + self.LINE_H // 2
             if y - self.LINE_H // 2 > bottom:
                 continue                        # still below the list (sliding in)
             tail = f"  ×{n}" if n > 1 else ""
-            text = f"[{key}]  {why}{tail}"
+            text = f"[{key}]  {why}{tail}"       # no time here: it is in diagnostik/aktivitas*.log
             maxw = self.W - 26                   # keep the line inside the window: ellipsize instead of clipping
             if self._fontobj.measure(text) > maxw:
                 prefix = f"[{key}]  "
@@ -2636,7 +3348,7 @@ class ActionFeed(tk.Toplevel):
                 while w and self._fontobj.measure(w) > avail:
                     w = w[:-1]
                 text = prefix + w.rstrip() + "…" + tail
-            color = _mix(_feed_color(why), "#000000", self.DIM * age / (self.LINES - 1))
+            color = _mix(self._color_for(key, why), "#000000", self.DIM * age / (self.LINES - 1))
             fresh = 1 - min(1.0, (now - self._born[i]) / self.FLASH_S) if i < len(self._born) else 0
             if fresh > 0:
                 color = _mix(color, "#ffffff", fresh)
@@ -2657,10 +3369,65 @@ class ActionFeed(tk.Toplevel):
         self._style()                           # Tk may put its own style back (show / lift)
         _stack_on_owner(self, self.app)         # right above its app window, not above every program
 
+    def _draw_header(self, c):
+        """Judul panel (feed terpisah) di baris atas. Default: teks abu rata-kanan + garis pemisah tipis."""
+        hy, hx = 3 + self.LINE_H // 2, self.W - 16
+        hfont = ("Segoe UI Semibold", 8)
+        for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (1, 1)):
+            c.create_text(hx + dx, hy + dy, text=self.HEADER, font=hfont, fill="#000000", anchor="e")
+        c.create_text(hx, hy, text=self.HEADER, font=hfont, fill="#aeb9c6", anchor="e")
+        c.create_line(16, self.LINE_H - 1, self.W - 14, self.LINE_H - 1, fill="#5a6673")
+
+    @staticmethod
+    def _round_pill(c, x0, y0, x1, y1, fill, outline):
+        """Badge membulat (sama seperti pill status 'Bot aktif')."""
+        r = (y1 - y0) // 2
+        pts = [x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1, x1 - r, y1,
+               x0 + r, y1, x0, y1, x0, y1 - r, x0, y0 + r, x0, y0]
+        return c.create_polygon(*pts, smooth=True, fill=fill, outline=outline)
+
+    def _color_for(self, key, why):
+        """Warna satu baris. Default: menurut jenis aksi (why). Subkelas bisa menimpanya (mis. per nomor skill)."""
+        return _feed_color(why)
+
     def hide(self):
         if self.state() != "withdrawn":
             self.withdraw()
         self._pos = None
+
+
+class SkillFeed(ActionFeed):
+    """Overlay TERPISAH, tepat di bawah daftar aksi: catatan pemantau skill (release / selesai cooldown /
+    lama cooldown). Isinya dari bot.skill_mon.actions. Warna dibedakan per NOMOR skill (bukan jenis aksi),
+    jadi semua baris skill yang sama berwarna sama; rata-atas supaya menempel di bawah daftar aksi."""
+    LINES = 6
+    TOP_ALIGN = True
+    HEADER = "PANTAU SKILL"
+    HDR_DOT = "#7fb8f5"                          # titik header (bergaya pill status 'Bot aktif')
+    PALETTE = ["#ff8a3d", "#4fd8ff", "#5dff7e", "#ffe100", "#a98bff", "#2ff5d2",
+               "#ff6fd0", "#8fd14f", "#ff5a5a", "#59b0ff"]   # warna per nomor skill (diulang kalau >10)
+
+    def _draw_header(self, c):
+        """Header bergaya PILL STATUS (seperti 'Bot aktif'): titik warna + teks pada badge membulat, rata-kanan."""
+        import tkinter.font as tkfont
+        if not hasattr(self, "_hfont"):
+            self._hfont = tkfont.Font(family=FONT, size=9)
+        cy, dot = self.LINE_H // 2, 4
+        tw = self._hfont.measure(self.HEADER)
+        x1, y0, y1 = self.W - 14, 1, self.LINE_H - 1
+        w = 9 + dot * 2 + 6 + tw + 10
+        x0 = x1 - w
+        self._round_pill(c, x0, y0, x1, y1, "#14171c", "#3a404a")
+        dx = x0 + 9 + dot
+        c.create_oval(dx - dot, cy - dot, dx + dot, cy + dot, fill=self.HDR_DOT, outline="#000000")
+        c.create_text(dx + dot + 6, cy, text=self.HEADER, font=(FONT, 9), fill="#e8eaed", anchor="w")
+
+    def _color_for(self, key, why):
+        try:
+            num = int(str(key))
+        except (TypeError, ValueError):
+            return _feed_color(why)
+        return self.PALETTE[(num - 1) % len(self.PALETTE)]
 
 
 class StatusBadge(tk.Toplevel):
@@ -2997,6 +3764,297 @@ class AnnotateOverlay(tk.Toplevel):
         if self.state() != "withdrawn":
             self.withdraw()
         self._pos = self._spec = None
+
+
+class InspectorOverlay(tk.Toplevel):
+    """Overlay inspektur yang MENUTUPI layar game. Terdiri dari 3 jendela:
+      1. kanvas besar semi-transparan (kotak + salib) -> game di bawah tetap terlihat;
+      2. TOOLBAR opak terpisah (tombol asli, tidak transparan) di kiri-atas;
+      3. TOOLTIP opak terpisah -> keterangan terbaca jelas (tidak ikut transparan).
+    Tampilan DIPISAH per KELOMPOK (Vitals / Skill & Buff / Peta / Berburu) supaya tidak tumpang tindih; pilih
+    kelompok lewat tombol di toolbar. Toggle '✎ Kalibrasi' membuat kotak editable di kelompok itu bisa digeser
+    (seret = pindah, pojok kanan-bawah = ubah ukuran, tahan Shift = persegi), lalu Simpan. Tanpa toggle: hover
+    kotak -> keterangan data yang diambil bot.
+    Kotak dalam koordinat LAYAR game; skala + origin dipakai untuk konversi balik ke piksel frame."""
+    BG = "#0b1020"
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.active = False
+        self.withdraw()
+        self.overrideredirect(True)
+        self.transient(app)
+        self.configure(bg=self.BG)
+        self.attributes("-alpha", 0.45)         # semi-transparan: game tetap terlihat, mouse tetap ditangkap
+        self.attributes("-topmost", True)
+        self.canvas = tk.Canvas(self, bg=self.BG, highlightthickness=0, bd=0)
+        self.canvas.pack(fill="both", expand=True)
+        import tkinter.font as tkfont
+        self._f = tkfont.Font(family=FONT, size=9)
+        self.group = "vitals"       # kelompok yang sedang tampil (Vitals / Skill & Buff / Peta / Berburu)
+        self.edit = False           # mode kalibrasi (kotak editable di grup ini bisa digeser)
+        self.boxes = []
+        self.scale = (1.0, 1.0)
+        self._geo = (0, 0, 0, 0)
+        self._hover = None
+        self._drag = None
+        self._tip_job = None
+        # ---- TOOLBAR opak (jendela sendiri, alpha penuh -> tombol tidak transparan) ----
+        self.bar = tk.Toplevel(app)
+        self.bar.withdraw()
+        self.bar.overrideredirect(True)
+        self.bar.configure(bg="#11182b", highlightthickness=1, highlightbackground="#3a4a63")
+        self.bar.attributes("-topmost", True)
+        self._build_bar()
+        # ---- TOOLTIP opak (jendela sendiri) ----
+        self.tip = tk.Toplevel(app)
+        self.tip.withdraw()
+        self.tip.overrideredirect(True)
+        self.tip.attributes("-topmost", True)
+        self.tip.configure(bg="#0a0f1c", highlightthickness=2, highlightbackground="#5a6673")
+        self.tip_title = tk.Label(self.tip, font=(FONT, 10, "bold"), bg="#0a0f1c", fg="#e8eaed",
+                                  justify="left", anchor="w")
+        self.tip_body = tk.Label(self.tip, font=(FONT, 9), bg="#0a0f1c", fg="#cdd6e0",
+                                 justify="left", anchor="w")
+        self.tip_title.pack(anchor="w", padx=10, pady=(7, 0))
+        self.tip_body.pack(anchor="w", padx=10, pady=(1, 8))
+        self.canvas.bind("<Motion>", self._on_motion)
+        self.canvas.bind("<Leave>", lambda e: self._hide_tip())
+        self.canvas.bind("<Button-1>", self._on_press)
+        self.canvas.bind("<B1-Motion>", self._on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        for wdg in (self, self.bar):
+            wdg.bind("<Escape>", lambda e: self.close())
+
+    def _build_bar(self):
+        b = self.bar
+        # pegangan geser (biar toolbar bisa dipindah kalau menutupi area yang dipindai bot)
+        self.grip = tk.Label(b, text="⠿", font=(FONT, 12, "bold"), bg="#11182b", fg="#6b7a90", cursor="fleur")
+        self.grip.pack(side="left", padx=(8, 2), pady=5)
+
+        def mk(text, cmd, color, pad=10):
+            btn = tk.Button(b, text=text, command=cmd, font=(FONT, 9, "bold"), bg=color, fg="#e8eaed",
+                            activebackground="#2d6cdf", activeforeground="#ffffff", relief="flat", bd=0,
+                            padx=pad, pady=5, cursor="hand2")
+            btn.pack(side="left", padx=3, pady=5)
+            return btn
+
+        # tombol pilih KELOMPOK (biar tampilan tidak tumpang tindih): Vitals / Skill & Buff / Peta / Berburu
+        self.grp_btns = {}
+        for key, label in self.app.INSPECT_GROUPS:
+            self.grp_btns[key] = mk(label, lambda k=key: self._set_group(k), "#1b2740", pad=8)
+        tk.Frame(b, width=2, bg="#3a4a63").pack(side="left", fill="y", padx=6, pady=4)
+        self.btn_cal = mk("✎  Kalibrasi", self._toggle_edit, "#1b2740")
+        self.btn_save = mk("💾  Simpan", self._save, "#1c8f4e")
+        mk("✕  Tutup", self.close, "#5a2130")
+        self.lbl_hint = tk.Label(b, text="", font=(FONT, 9), bg="#11182b", fg="#9fb4c7", cursor="fleur")
+        self.lbl_hint.pack(side="left", padx=(8, 12))
+        self._bar_drag = None
+        for wdg in (b, self.grip, self.lbl_hint):
+            wdg.bind("<Button-1>", self._bar_press)
+            wdg.bind("<B1-Motion>", self._bar_move)
+            wdg.bind("<ButtonRelease-1>", self._bar_release)
+
+    def _bar_press(self, e):
+        self._bar_drag = (e.x_root, e.y_root, self.bar.winfo_rootx(), self.bar.winfo_rooty())
+
+    def _bar_move(self, e):
+        if not self._bar_drag:
+            return
+        px, py, ox, oy = self._bar_drag
+        self.bar.geometry(f"+{ox + (e.x_root - px)}+{oy + (e.y_root - py)}")
+
+    def _bar_release(self, e):
+        self._bar_drag = None
+
+    # ---------- buka / tutup ----------
+    def open(self, gx, gy, gw, gh, boxes, scale):
+        self.boxes, self.scale, self._hover = boxes, scale, None
+        self.group, self.edit = "vitals", False
+        self._geo = (int(gx), int(gy), int(gw), int(gh))
+        self.active = True
+        self.canvas.configure(width=gw, height=gh)
+        self.geometry(f"{int(gw)}x{int(gh)}+{int(gx)}+{int(gy)}")
+        if self.state() == "withdrawn":
+            self.deiconify()
+        self._place_bar()
+        if self.bar.state() == "withdrawn":
+            self.bar.deiconify()
+        self._update_bar()
+        self._draw()
+        for wdg in (self, self.bar):
+            wdg.lift()
+            wdg.attributes("-topmost", True)
+        try:
+            self.bar.focus_force()
+        except Exception:
+            pass
+
+    def _place_bar(self):
+        gx, gy, gw, gh = self._geo
+        self.bar.update_idletasks()
+        bh = self.bar.winfo_reqheight() or 40
+        self.bar.geometry(f"+{gx + 12}+{gy + gh - bh - 14}")   # bawah-kiri (hindari area pindai di atas); bisa digeser
+
+    def close(self):
+        self.active = False
+        self._hide_tip()
+        for wdg in (self, self.bar):
+            if wdg.state() != "withdrawn":
+                wdg.withdraw()
+
+    def _set_group(self, g):
+        self.group = g
+        self._hover = None
+        self._hide_tip()
+        self._update_bar()
+        self._draw()
+
+    def _toggle_edit(self):
+        self.edit = not self.edit
+        self._hover = None
+        self._hide_tip()
+        self._update_bar()
+        self._draw()
+
+    def _update_bar(self):
+        act, idle = "#2d6cdf", "#1b2740"
+        for key, btn in self.grp_btns.items():
+            btn.configure(bg=act if key == self.group else idle)
+        self.btn_cal.configure(bg="#1c8f4e" if self.edit else idle)
+        n_edit = sum(1 for b in self.boxes if b.get("group") == self.group and b.get("editable"))
+        if self.edit:
+            self.btn_save.configure(state="normal")
+            self.lbl_hint.configure(
+                text=("Seret = pindah · pojok = ubah ukuran (tahan Shift = persegi) · Simpan"
+                      if n_edit else "Tidak ada kotak yang bisa dikalibrasi di kelompok ini"),
+                fg="#9fb4c7")
+        else:
+            self.btn_save.configure(state="disabled")
+            self.lbl_hint.configure(text="Hover kotak untuk lihat data bot   |   ✎ Kalibrasi untuk geser · ⠿ pindah bar",
+                                    fg="#9fb4c7")
+        self.bar.lift()
+
+    def _save(self):
+        ok = bool(getattr(self.app, "_save_inspector", lambda _b: False)(self.boxes))
+        self.lbl_hint.configure(text="Tersimpan ✓ (dipakai semua window saat start)" if ok else "Gagal menyimpan",
+                                fg="#5ee39a" if ok else "#ff7a7a")
+        self.after(1800, lambda: self._update_bar() if self.active else None)
+
+    # ---------- gambar ----------
+    def _visible(self, b):
+        """Hanya tampilkan kotak milik kelompok yang sedang dipilih (biar tidak tumpang tindih)."""
+        return b.get("group") == self.group
+
+    def _draw(self):
+        c = self.canvas
+        c.delete("all")
+        for b in self.boxes:
+            if self._visible(b):
+                self._draw_box(b, b is self._hover and not self.edit)
+
+    def _draw_box(self, b, hot):
+        c = self.canvas
+        col = b["color"]
+        if b["shape"] == "cross":
+            cx, cy, s = int(b["x"]), int(b["y"]), 11
+            c.create_line(cx - s, cy, cx + s, cy, fill=col, width=2)
+            c.create_line(cx, cy - s, cx, cy + s, fill=col, width=2)
+            c.create_text(cx + 13, cy, text=b["label"], anchor="w", fill=col, font=(FONT, 8, "bold"))
+            if self.edit and b.get("editable"):
+                c.create_oval(cx - 4, cy - 4, cx + 4, cy + 4, outline=col, width=2)
+            return
+        x, y, w, h = int(b["x"]), int(b["y"]), int(b["w"]), int(b["h"])
+        dash = () if (b.get("editable") or not self.edit) else (3, 3)
+        c.create_rectangle(x, y, x + w, y + h, outline=col, width=3 if hot else 2, dash=dash)
+        c.create_text(x + 3, max(6, y - 8), text=b["label"], anchor="w", fill=col, font=(FONT, 8, "bold"))
+        if self.edit and b.get("editable"):
+            c.create_rectangle(x + w - 7, y + h - 7, x + w + 7, y + h + 7, fill=col, outline="#000000")
+
+    # ---------- tooltip opak ----------
+    def _show_tip(self, b):
+        lines = b["desc"].split("\n")
+        self.tip_title.configure(text=lines[0], fg=b["color"])
+        self.tip_body.configure(text="\n".join(lines[1:]) or " ")
+        self.tip.configure(highlightbackground=b["color"])
+        self.tip.update_idletasks()
+        gx, gy, gw, gh = self._geo
+        tw, th = self.tip.winfo_reqwidth(), self.tip.winfo_reqheight()
+        if b["shape"] == "cross":
+            bx, by = b["x"] + 16, b["y"] + 16
+        else:
+            bx, by = b["x"], b["y"] + b.get("h", 0) + 10
+        tx = min(max(gx + 6, gx + int(bx)), gx + gw - tw - 6)
+        ty = min(max(gy + 6, gy + int(by)), gy + gh - th - 6)
+        self.tip.geometry(f"+{int(tx)}+{int(ty)}")
+        if self.tip.state() == "withdrawn":
+            self.tip.deiconify()
+        self.tip.lift()
+
+    def _hide_tip(self):
+        if self.tip.state() != "withdrawn":
+            self.tip.withdraw()
+
+    # ---------- hit testing ----------
+    def _box_at(self, x, y, editable_only=False):
+        for b in reversed(self.boxes):
+            if not self._visible(b) or (editable_only and not b.get("editable")):
+                continue
+            if b["shape"] == "cross":
+                if abs(x - b["x"]) <= 11 and abs(y - b["y"]) <= 11:
+                    return b
+            elif b["x"] <= x <= b["x"] + b["w"] and b["y"] <= y <= b["y"] + b["h"]:
+                return b
+        return None
+
+    def _handle_at(self, x, y):
+        for b in reversed(self.boxes):
+            if not b.get("editable") or b["shape"] == "cross" or not self._visible(b):
+                continue
+            if abs(x - (b["x"] + b["w"])) <= 9 and abs(y - (b["y"] + b["h"])) <= 9:
+                return b
+        return None
+
+    # ---------- mouse ----------
+    def _on_motion(self, e):
+        if self._drag or self.edit:
+            return
+        b = self._box_at(e.x, e.y)
+        if b is not self._hover:
+            self._hover = b
+            self._draw()
+            if b:
+                self._show_tip(b)
+            else:
+                self._hide_tip()
+
+    def _on_press(self, e):
+        if not self.edit:
+            return
+        hb = self._handle_at(e.x, e.y)
+        if hb:
+            self._drag = (hb, "resize", 0, 0)
+            return
+        b = self._box_at(e.x, e.y, editable_only=True)
+        if b:
+            self._drag = (b, "point" if b["shape"] == "cross" else "move", e.x - b["x"], e.y - b["y"])
+
+    def _on_drag(self, e):
+        if not self._drag:
+            return
+        b, kind, dx, dy = self._drag
+        if kind in ("move", "point"):
+            b["x"], b["y"] = e.x - dx, e.y - dy
+        elif kind == "resize":
+            w, h = max(6, e.x - b["x"]), max(6, e.y - b["y"])
+            if e.state & 0x0001:            # Shift ditahan -> kunci jadi persegi sempurna (w = h)
+                w = h = max(w, h)
+            b["w"], b["h"] = w, h
+        self._draw()
+
+    def _on_release(self, e):
+        self._drag = None
 
 
 class StartupPicker(ctk.CTkToplevel):
@@ -3716,9 +4774,6 @@ SKILL_DIFF_FIELDS = [
     _onoff,
     lambda d: f"tombol menjadi {d.get('key')}",
     lambda d: f"cooldown menjadi {_fmt_num(d.get('cooldown'))} detik",
-    lambda d: ("kondisi: AoE (≥%d monster)" % int(d.get('mobs', 2) or 2)) if d.get('when') == 'multi'
-    else ("kondisi: fokus (<%d monster)" % int(d.get('mobs', 2) or 2)) if d.get('when') == 'single'
-    else "kondisi: selalu nembak",
 ]
 BUFF_DIFF_FIELDS = [
     _onoff,

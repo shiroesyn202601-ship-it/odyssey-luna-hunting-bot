@@ -752,6 +752,7 @@ class Solver:
         self.slot = 1                   # set by the worker: window number and game account (for the record)
         self.account = None
         self.open = False               # captcha window on screen (the bot leaves the keyboard alone then)
+        self.seen = 0                   # captcha windows found so far (the app watches this number)
         self._char_name = ""
         self._round = None              # current window: {"shot", "box", "r" (reading), "typed" (bot), "seen"}
         self.configure(bot.cfg)
@@ -807,6 +808,15 @@ class Solver:
                                   "angka warna lain": "angka warna lain"}.get(
                                r.get("how"), "angka"))
         self._notify(result, r["code"] if code is None else code, pic)
+
+    def _notify_open(self):
+        """Windows notification the moment the captcha window is found, BEFORE the bot answers it (sent from
+        here, not from the app's screen refresh, which only noticed it after the answer)."""
+        if not self.cfg.get("notify", True):
+            return
+        from . import notify
+        where = notify.who(self.slot, self.account, getattr(self.bot, "char_name", "") or "")
+        notify.toast("Captcha muncul!", f"{where} — bot sedang menjawab; cek kalau gagal.")
 
     def _notify(self, result, code, pic=None):
         """Windows notification with the outcome of each try: right / wrong, and at which try."""
@@ -924,6 +934,9 @@ class Solver:
             self.next_check = now + CHECK_EVERY
             self._diag_miss(frame, now)        # text box has the keyboard but no captcha found? save a picture
             return False
+        if not self.open:
+            self.seen += 1                      # the app counts these and brings itself to the front
+            self._notify_open()
         self.open = True
         bot = self.bot
         if self._round is None:

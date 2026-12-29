@@ -7,7 +7,12 @@ class MapMixin:
     # ---------- walking with the world map (W): the game walks there itself, around walls ----------
     MAP_KEY = "w"
     MAP_NEAR = 6                    # this close = "there": a world-map click can't place the character finer
-    MAP_TRIES = 5                   # map clicks without getting closer -> walk with ground clicks instead
+    MAP_TRIES = 6                   # map clicks without getting closer -> learn the map again (still by world map)
+    MAP_K_DEFAULT = 1.0             # world map: 1 px = 1 map unit (measured on Alker Harbor, Gate of Alker, Nera Harbor)
+    MAP_STALL = 25.0                # s of map walking without getting closer -> change how the click is placed
+    # the exact spot isn't walkable (ship wreck, rock, crowd)? the next clicks go to spots around it -- any of them
+    # is still "at the spot" for hunting (see _near_ok)
+    GOAL_OFFSETS = ((0, 0), (0, 0), (5, 0), (-5, 0), (0, 5), (0, -5), (7, 7), (-7, -7), (7, -7), (-7, 7))
 
     @staticmethod
     def _map_area(frame):
@@ -37,28 +42,34 @@ class MapMixin:
         return float(line.mean(axis=1).max()) > 0.7
 
     def _map_marker(self, frame):
-        """Centre of the red arrow (the character) on the open world map, or None. Same robust red-blob find as
-        the map overlay's pin: a morphological close joins the arrow's split parts and the colour band is a little
-        wider, so the arrow is still found over dark/watery maps (where the old stricter test often missed it and
-        the bot then closed the map without clicking)."""
-        x0, y0, x1, y1 = self._map_area(frame)
-        h, w = frame.shape[:2]
-        x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
-        if x1 - x0 < 50 or y1 - y0 < 50:
+        """The character's pin on the open world map (same point as the overlay's pin, so the walk and the overlay
+        agree), or None. Uses the detected map canvas when the Peta tab is found, else the fixed map area."""
+        canvas = None
+        try:
+            info = self.detect_map(frame)
+            canvas = info and info.get("canvas")
+        except Exception:
+            canvas = None
+        if not canvas:
+            x0, y0, x1, y1 = self._map_area(frame)
+            h, w = frame.shape[:2]
+            x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
+            if x1 - x0 < 50 or y1 - y0 < 50:
+                return None
+            canvas = (x0, y0, x1 - x0, y1 - y0)
+        return self._find_map_pin(frame, canvas)
+
+    def _map_ref(self):
+        """Overlay model for world-coordinate -> map pixel: (k, world0, pin0), where k is pixels per map unit
+        (fit from the pin samples collected while hunting) and (world0, pin0) is a recent sample. Lets the
+        world-map walk place its click from the known coordinate, without re-finding the arrow in the frame
+        (which can lock onto other red map markers). None until the overlay has a trusted scale and a sample."""
+        k = self._overlay_k
+        samples = getattr(self, "_map_samples", None)
+        if not k or not samples:
             return None
-        red = self._red_mask(frame[y0:y1, x0:x1])
-        red = cv2.morphologyEx(red, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
-        n, _, st, _ = cv2.connectedComponentsWithStats(red, 8)
-        best = None
-        for i in range(1, n):
-            bx, by, bw, bh, area = st[i]
-            if not (25 <= area <= 260 and 5 <= bw <= 24 and 6 <= bh <= 28 and 0.4 <= bw / bh <= 1.8):
-                continue
-            if area < 0.4 * bw * bh:
-                continue
-            if best is None or area > best[0]:
-                best = (area, (x0 + bx + bw / 2, y0 + by + bh / 2))
-        return best[1] if best else None
+        world0, pin0 = samples[-1]
+        return float(k), (float(world0[0]), float(world0[1])), (float(pin0[0]), float(pin0[1]))
 
     def _portal_dialog_no(self, frame):
         """Walking over a map exit asks "Are you going to move to ...? Yes / No": answer No (staying in this
@@ -82,20 +93,31 @@ class MapMixin:
         """Open the world map, click the goal on it, close it. The game walks there by itself (also with the
         map closed) and finds the way around houses and walls. True when the click was made."""
         purpose = st.get("purpose", "Jalan")
-        if not self._map_open(self.grab()):
-            self.press(self.MAP_KEY, f"Buka world map ({purpose})")
-            self._sleep(0.9)
         f = self.grab()
+        if not self._map_open(f):
+            self.press(self.MAP_KEY, f"Buka world map ({purpose})")
+            f = self._wait_map(True, 1.5)       # go on as soon as it shows (was a fixed 0.9 s wait)
         is_open = self._map_open(f)
-        mk = self._map_marker(f) if is_open else None
+        now_c = self.coords(f) or cur
+        # PREFER the overlay's model (scale + a reference world->pin sample, fit while hunting) over finding the
+        # arrow in the frame: on some maps (e.g. Nera Harbor / War Zone) the "largest red blob" arrow search
+        # locks onto another red map marker (a place pin, a map-scroll arrow) far from the real character arrow,
+        # so every click went the wrong way and the walk never arrived (the loop the user saw). The model gives
+        # the arrow's pixel straight from the known coordinate, and the goal's pixel the same way -- no guessing.
+        ref = self._map_ref() if is_open and not st.get("no_model") else None
+        if ref and now_c:
+            k0, world0, pin0 = ref
+            mk = (pin0[0] + (now_c[0] - world0[0]) * k0, pin0[1] - (now_c[1] - world0[1]) * k0)
+            self.map_k, self.map_k_learned = k0, True   # overlay scale is measured: no bootstrap cap needed
+        else:
+            mk = self._map_marker(f) if is_open else None
         if mk is None:
             if is_open:                 # map open, but no arrow on it: close it again
                 self.press(self.MAP_KEY, f"Tutup world map ({purpose})")
                 self._sleep(0.3)
             return False
-        now_c = self.coords(f) or cur
         prev = st.get("mk_prev")
-        if prev:                        # learn map pixels per map unit from the arrow moving
+        if prev and not ref:            # learn map pixels per map unit from the arrow moving (only without a model)
             dc = math.hypot(now_c[0] - prev[1][0], now_c[1] - prev[1][1])
             dm = math.hypot(mk[0] - prev[0][0], mk[1] - prev[0][1])
             if dc >= 15 and 0.2 < dm / dc < 5:
@@ -103,10 +125,19 @@ class MapMixin:
                 self.map_k_learned = True   # a real move: the scale is trusted from here on
         st["mk_prev"] = (mk, now_c)
         k = self.map_k
-        # the exact spot isn't walkable (water, house, crowd)? try a little beside it on the next clicks
-        ox, oy = ((0, 0), (0, 0), (4, 0), (-4, 0), (0, 4), (0, -4))[min(st.get("mw_tries", 0), 5)]
+        # the exact spot isn't walkable (water, wreck, crowd)? the next clicks go to spots around it
+        ox, oy = self.GOAL_OFFSETS[st.get("off_i", 0) % len(self.GOAL_OFFSETS)]
+        bx_, by_ = getattr(self, "_click_bias", (0.0, 0.0))
         gx, gy = goal[0] + ox, goal[1] + oy
-        tx, ty = mk[0] + (gx - now_c[0]) * k, mk[1] - (gy - now_c[1]) * k   # map y grows upward
+        if st.get("half"):          # long way the game won't path: click a point part of the way first
+            dd = math.hypot(gx - now_c[0], gy - now_c[1])
+            if dd > 30:
+                s_ = max(20.0, dd * 0.5) / dd
+                gx, gy = now_c[0] + (gx - now_c[0]) * s_, now_c[1] + (gy - now_c[1]) * s_
+        st["click_goal"], st["click_from"] = (gx, gy), tuple(now_c)
+        # learned correction: where the character really stopped vs where it was sent (see _learn_click_bias)
+        cgx, cgy = gx - bx_, gy - by_
+        tx, ty = mk[0] + (cgx - now_c[0]) * k, mk[1] - (cgy - now_c[1]) * k   # map y grows upward
         # BOOTSTRAP: until the scale is learned, k is only the 1.0 guess. A full-distance click with a wrong
         # guess lands off walkable ground -> the character doesn't move -> the game never drops a destination
         # icon and the scale is never learned: the "buka map, klik tak kena, tutup map" loop the user sees. The
@@ -121,36 +152,64 @@ class MapMixin:
                 s = cap / dpx
                 tx, ty = mk[0] + (tx - mk[0]) * s, mk[1] + (ty - mk[1]) * s
                 near = True
-        x0, y0, x1, y1 = self._map_area(f)
+        mv = self.map_view                      # the detected map canvas is more exact than the fixed guess
+        if mv and mv.get("canvas"):
+            cxs, cys, cw, ch = mv["canvas"]
+            x0, y0, x1, y1 = cxs, cys, cxs + cw, cys + ch
+        else:
+            x0, y0, x1, y1 = self._map_area(f)
         cx, cy = min(max(tx, x0 + 4), x1 - 4), min(max(ty, y0 + 4), y1 - 4)
         edge = (cx, cy) != (tx, ty)             # goal beyond the picture: go as far as the edge first
         tx, ty = cx, cy
-        self._save_map_walk_diag(f, mk, (tx, ty), goal, near or not self.map_k_learned)
+        self._save_map_walk_diag(f, mk, (tx, ty), goal, False if ref else (near or not self.map_k_learned))
         tag = " (mendekat dulu, skala map belum terukur)" if near else (
             " (tepi map dulu, terlalu jauh)" if edge else "")
         self.click(int(round(tx)), int(round(ty)), "%s: klik map -> %s,%s%s" % (
-            purpose, goal[0], goal[1], tag))
-        self._sleep(0.4)
+            purpose, int(round(gx)), int(round(gy)), tag))
+        if st.get("off_i") or st.get("relearn"):
+            log.info("Klik map ke %d,%d (dari %s, panah %s%s)", round(gx), round(gy), now_c,
+                     (int(mk[0]), int(mk[1])), ", model skala" if ref else ", panah dicari di peta")
+        self._sleep(0.2)
         self.press(self.MAP_KEY, f"Tutup world map ({purpose})")
-        self._sleep(0.6)
-        if self._map_open(self.grab()):         # W not taken yet: W once more (never Esc: that opens the game Menu)
-            self._sleep(0.6)
-            if self._map_open(self.grab()):
-                self.press(self.MAP_KEY, f"Tutup world map ({purpose})")
-                self._sleep(0.4)
+        if self._map_open(self._wait_map(False, 1.2)):  # W not taken yet: W once more (never Esc: game Menu)
+            self.press(self.MAP_KEY, f"Tutup world map ({purpose})")
+            self._wait_map(False, 0.8)
+        st["walk_t0"] = time.time()             # walk trace (see _walk_trace)
         return True
+
+    def _wait_map(self, want_open, limit):
+        """Look every ~0.12 s until the world map is open (want_open) / closed, at most `limit` s; the last frame."""
+        end = time.time() + limit
+        time.sleep(0.12)
+        f = self.grab()
+        while bool(self._map_open(f)) != want_open and time.time() < end:
+            time.sleep(0.12)
+            f = self.grab()
+        if want_open and self._map_open(f):
+            time.sleep(0.15)                    # the map is drawn: give the arrow a moment to be painted too
+            f = self.grab()
+        return f
+
+    def _walk_trace(self, st, cur, dist, now):
+        """Activity record while walking after a map click: the position each time it changes (at most every
+        0.7 s) and how long since the map was closed, to see in the log how fast "arrived" is noticed."""
+        t0 = st.get("walk_t0")
+        if not t0 or cur == st.get("tr_pos") or now - st.get("tr_at", 0.0) < 0.7:
+            return
+        st["tr_pos"], st["tr_at"] = cur, now
+        self._record("~", "jalan: posisi %s,%s jarak %.0f (+%.1f dtk setelah klik)" % (cur[0], cur[1], dist, now - t0))
 
     def _nav_move(self, frame, st, goal, tolerance, now, max_minutes=None):
         """Walk toward map coordinates `goal` by clicking it on the world map; waits while the character walks.
-        Same results as _click_move ("moving", "arrived", "nocoords", "othermap", "timeout"), which is used
-        instead when the world map doesn't work (several clicks without getting closer)."""
+        Results: "moving", "arrived", "nocoords", "othermap", "timeout". Always by the world map (open, click,
+        close): ground clicks got lost on the way back too often. When the map clicks don't get closer, the way the
+        click is placed is learned again (see _map_relearn) instead of switching to ground clicks."""
         if self._portal_dialog_no(frame):
             return "moving"
+        self._prof("cek dialog portal")
         # a map click is not finer than a few units: closer than that it clicked the same point again and again
         # (open map, click, close, ...) while the character didn't move at all
         tolerance = max(tolerance, self.MAP_NEAR)
-        if st.get("ground"):
-            return self._click_move(frame, st, goal, tolerance, now, max_minutes)
         cur = self.coords(frame)
         if cur is None:
             st["nav_fail"] += 1
@@ -159,53 +218,178 @@ class MapMixin:
             self._sleep(0.5)
             return "moving"
         st["nav_fail"] = 0
-        anchor = self.coord_anchor or vision.find_coord_anchor(frame)
-        if st.get("map") is not None and anchor:
-            self.coord_anchor = anchor
-            sig = vision.map_signature(frame, anchor)
-            if sig is not None and float(abs(sig - st["map"]).mean()) > 15:
-                # the map-name bar looks different: only "another map" when it stays so (a window being closed,
-                # a dialog, ... changed it for a moment, and the spot was switched off while still in the map)
-                st["other_since"] = st.get("other_since") or now
-                st["other_n"] = st.get("other_n", 0) + 1
-                if st["other_n"] >= 6 and now - st["other_since"] >= 3:
-                    return "othermap"
-                self._sleep(0.4)
-                return "moving"
-            st["other_since"], st["other_n"] = None, 0
+        self._prof("baca koordinat")
+        other = self._other_map_check(frame, st, now)
+        self._prof("cek map lain")
+        if other:
+            return other
         dist = math.hypot(goal[0] - cur[0], goal[1] - cur[1])
         st["cur"], st["dist"] = cur, dist
+        self._walk_trace(st, cur, dist, now)
         if dist <= tolerance:
-            return "arrived"
+            return self._arrived()
         if now - st["nav_start"] > (max_minutes or self.dcfg["nav_max_minutes"]) * 60:
             return "timeout"
+        # nyangkut: sudah lama buka/klik/tutup world map tanpa makin dekat -> cara menaruh klik di map dipelajari
+        # ulang (model skala salah / panah salah dikenali), tetap lewat world map
+        stall = self._nav_progress(st, dist, now)
+        near_ok = self._near_ok(tolerance)
+        if stall > RETURN_STUCK and dist <= near_ok:
+            log.info("Cukup dekat dengan tujuan (jarak %.0f, klik map tak bisa lebih dekat) -> dianggap sampai", dist)
+            return self._arrived()
+        if stall > self.MAP_STALL:
+            self._map_relearn(st, cur, now, "%.0f dtk tak makin dekat" % self.MAP_STALL)
+            return "moving"
         if st.get("mw_at"):                     # walking after a map click: wait while it keeps moving
             if cur != st["mw_pos"]:
                 st["mw_pos"], st["mw_moved"] = cur, now
-            if now - st["mw_moved"] < 1.6 and now - st["mw_at"] < 90:
+            if now - st["mw_moved"] < 1.6 and now - st["mw_at"] < 60:
                 self._sleep(0.3)
                 return "moving"
+        self._learn_click_bias(st, cur)
         # the game stops a step or two short of a map click: that is "there" (it opened the map a second time
         # for the same point only to walk 1-2 more units)
         if st.get("mw_at") and dist <= max(tolerance, 4):
-            return "arrived"
+            return self._arrived()
         # (re)click: first time, stopped short (crowd / monster in the way) or not walking at all
         if dist < st.get("mw_best", 1e9) - 1.5:
             st["mw_best"], st["mw_tries"] = dist, 0
         else:
             st["mw_tries"] = st.get("mw_tries", 0) + 1
             if dist <= max(tolerance, 4):
-                return "arrived"        # the game stops a step short; another click doesn't get closer
+                return self._arrived()        # the game stops a step short; another click doesn't get closer
+            if st["mw_tries"] >= 2 and dist <= near_ok:
+                log.info("Klik map tak bisa lebih dekat (jarak %.0f) -> dianggap sampai", dist)
+                return self._arrived()
+            if st.get("mw_at"):
+                st["off_i"] = st.get("off_i", 0) + 1    # next click: a spot beside the goal
         if st["mw_tries"] >= self.MAP_TRIES:
-            log.info("Jalan lewat world map tidak mendekat di %s -> jalan dengan klik di tanah", cur)
-            st.update(ground=True, stuck=0)
+            self._map_relearn(st, cur, now, "%d klik map tak makin dekat" % self.MAP_TRIES)
             return "moving"
         if self._map_walk(cur, goal, st):
             st.update(mw_at=now, mw_pos=cur, mw_moved=now + 1.0)
         else:
             log.info("World map (tombol W) tidak terbuka / panah karakter tidak ketemu")
             st["mw_tries"] += 1
+        self._save_nav(st, now)
         return "moving"
+
+    def _learn_click_bias(self, st, cur):
+        """After a map click the character stopped: if it walked (>= 3 units) and stopped near the clicked
+        goal (<= 15), the difference is how far map clicks land off (pin reading / map offset). Averaged into
+        _click_bias (map units) and taken off the next clicks, so they land on the goal itself."""
+        goal, start = st.get("click_goal"), st.get("click_from")
+        if not goal or not start or cur is None:
+            return
+        st["click_goal"] = None
+        if math.hypot(cur[0] - start[0], cur[1] - start[1]) < 3:
+            return                          # didn't walk (blocked / fight): says nothing about the click
+        ex, ey = cur[0] - goal[0], cur[1] - goal[1]
+        if math.hypot(ex, ey) > 15:
+            return                          # stopped far away (blocked on the way): not a click offset
+        bx, by = getattr(self, "_click_bias", (0.0, 0.0))
+        bx = max(-10.0, min(10.0, bx * 0.6 + ex * 0.4))
+        by = max(-10.0, min(10.0, by * 0.6 + ey * 0.4))
+        self._click_bias = (bx, by)
+        if abs(ex) + abs(ey) >= 3:
+            log.info("Klik map mendarat %+.0f,%+.0f dari tujuan -> koreksi klik berikutnya %+.1f,%+.1f",
+                     ex, ey, -bx, -by)
+
+    def _home_tol(self):
+        """How close counts as "back at the hunting spot": a little off is fine (Pengaturan hunt_area.arrive,
+        default 7 units), never more than a third of the hunting radius."""
+        arrive = float(self.acfg.get("arrive", 7) or 0)
+        arrive = min(arrive, max(3.0, float(self.acfg.get("radius", 30)) / 3.0))
+        return max(float(self.acfg.get("tolerance", 2)), self.MAP_NEAR, arrive)
+
+    def _arrived(self):
+        self._nav_mem = None            # a new walk later starts fresh (no old "stuck" time carried over)
+        return "arrived"
+
+    def _near_ok(self, tolerance):
+        """Close enough to stop trying for a map click that doesn't get closer (the spot itself may not be
+        walkable): a third of the hunting radius, at most 10 units, never less than the tolerance."""
+        return max(tolerance, min(10.0, float(self.acfg.get("radius", 30)) * 0.3))
+
+    def _map_relearn(self, st, cur, now, why):
+        """The world-map clicks don't bring the character closer: change how the click is placed, step by step,
+        and keep walking by the world map. 1st time: stop using the overlay model (scale + reference pin; maybe from
+        an old map / window place) and find the red arrow on the map instead. After that: forget the measured scale
+        too, so the clicks go a short safe distance toward the goal and the scale is measured again from the move."""
+        st["relearn"] = st.get("relearn", 0) + 1
+        if st["relearn"] % 2 == 1:
+            log.info("Jalan lewat world map tak mendekat di %s (%s) -> panah karakter dicari langsung di peta, "
+                     "klik setengah jalan dulu", cur, why)
+            st["no_model"] = True
+            st["half"] = True
+        else:
+            log.info("Jalan lewat world map tetap tak mendekat di %s (%s) -> pakai model skala lagi, skala %.2f",
+                     cur, why, self.MAP_K_DEFAULT)
+            st["no_model"] = False
+            st["half"] = not st.get("half")
+            self.map_k, self.map_k_learned = self.MAP_K_DEFAULT, True
+        st.update(mw_tries=0, mw_best=1e9, mk_prev=None, mw_at=None, prog_best=1e9, prog_at=now)
+        self._save_nav(st, now)
+
+    _NAV_KEEP = ("no_model", "half", "off_i", "relearn", "prog_best", "prog_at")
+
+    def _save_nav(self, st, now):
+        if st.get("goal_pos") is not None:
+            self._nav_mem = {"goal": st["goal_pos"], "at": now, **{k: st.get(k) for k in self._NAV_KEEP}}
+
+    def _other_map_check(self, frame, st, now):
+        """Has the character left the map of this walk? None (same map), "moving" (looks different, waiting to be
+        sure) or "othermap". The map-name bar is compared as a picture first; when it stays different, the map
+        NAME is read (OCR) and compared with the hunting spot's: a popup over the bar, a notification, day/night
+        light... changed the picture but not the map -> the walk goes on with the new picture. That false
+        "another map" used to switch the hunting spot off for good (the bot then hunted anywhere, far away)."""
+        anchor = self.coord_anchor or vision.find_coord_anchor(frame)   # reset when the game area resizes
+        if st.get("map") is None or not anchor:
+            return None
+        self.coord_anchor = anchor
+        sig = vision.map_signature(frame, anchor)
+        if sig is None or float(abs(sig - st["map"]).mean()) <= 15:
+            st["other_since"], st["other_n"] = None, 0
+            return None
+        # the map-name bar looks different: only "another map" when it stays so (a window being closed,
+        # a dialog, ... changed it for a moment)
+        st["other_since"] = st.get("other_since") or now
+        st["other_n"] = st.get("other_n", 0) + 1
+        if st["other_n"] >= 6 and now - st["other_since"] >= 3:
+            same = self._same_map_name(frame, anchor)
+            if same:
+                log.info("Gambar bar nama map berubah tapi namanya sama (%s) -> tetap di map ini", same)
+                if self.home and self.home.get("map") is st["map"]:
+                    self.home["map"] = sig
+                st["map"] = sig
+                st["other_since"], st["other_n"] = None, 0
+                return None
+            return "othermap"
+        self._sleep(0.4)
+        return "moving"
+
+    @staticmethod
+    def _norm_name(n):
+        return re.sub(r"[^a-z0-9]", "", (n or "").lower())
+
+    def _same_map_name(self, frame, anchor):
+        """The map name now is (about) the hunting spot's map name -> that name, else "" (other map / unknown).
+        When the name can't be read now, the spot's map is assumed (better than dropping the spot)."""
+        ref = self._norm_name((self.home or {}).get("name"))
+        if not ref:
+            return ""
+        try:
+            now_name = textread.map_name(frame, anchor)
+        except Exception:
+            now_name = ""
+        cur = self._norm_name(now_name)
+        if not cur:
+            return self.home["name"]
+        import difflib
+        if difflib.SequenceMatcher(None, ref, cur).ratio() >= 0.75:
+            return now_name
+        log.info("Nama map sekarang '%s' != titik berburu '%s'", now_name, self.home["name"])
+        return ""
 
     def _click_move(self, frame, st, goal, tolerance, now, max_minutes=None):
         """One click toward map coordinates `goal`. st keeps nav_start, nav_fail, stuck, map (signature or
@@ -220,21 +404,13 @@ class MapMixin:
             self._sleep(0.5)
             return "moving"
         st["nav_fail"] = 0
-        anchor = self.coord_anchor or vision.find_coord_anchor(frame)   # reset when the game area resizes
-        if st.get("map") is not None and anchor:
-            self.coord_anchor = anchor
-            sig = vision.map_signature(frame, anchor)
-            if sig is not None and float(abs(sig - st["map"]).mean()) > 15:
-                st["other_since"] = st.get("other_since") or now       # only when it stays different (see
-                st["other_n"] = st.get("other_n", 0) + 1                # _nav_move)
-                if st["other_n"] >= 6 and now - st["other_since"] >= 3:
-                    return "othermap"
-                self._sleep(0.4)
-                return "moving"
-            st["other_since"], st["other_n"] = None, 0
+        other = self._other_map_check(frame, st, now)
+        if other:
+            return other
         dx, dy = goal[0] - cur[0], goal[1] - cur[1]
         dist = math.hypot(dx, dy)
         st["cur"], st["dist"] = cur, dist
+        self._nav_progress(st, dist, now)
         if dist <= tolerance:
             return "arrived"
         if now - st["nav_start"] > (max_minutes or self.dcfg["nav_max_minutes"]) * 60:
@@ -280,16 +456,32 @@ class MapMixin:
             return True
         frame = frame if frame is not None else self.grab()
         cur = self.coords(frame)
+        if cur is not None:                     # a second frame must read the same place (one misread digit
+            time.sleep(0.25)                    # recorded a spot far away -> the bot walked there / hunted far)
+            frame2 = self.grab()
+            cur2 = self.coords(frame2)
+            if cur2 is None or math.hypot(cur2[0] - cur[0], cur2[1] - cur[1]) > 2:
+                log.info("Koordinat titik berburu belum stabil (%s / %s) -> baca lagi", cur, cur2)
+                cur = None
+            else:
+                cur, frame = cur2, frame2
         if cur is None:
             self._home_pending = True           # try again on the next frames (coordinates not read yet)
             return False
         self._home_pending = False
         sig = vision.map_signature(frame, self.coord_anchor) if self.coord_anchor else None
-        self.home = {"pos": cur, "map": sig}
+        name = ""
+        try:
+            name = textread.map_name(frame, self.coord_anchor) if self.coord_anchor else ""
+        except Exception:
+            pass
+        self.home = {"pos": cur, "map": sig, "name": name}
+        self._home_name_at = time.time() + 20
         self.homing = None
         self.trail = [cur]
         self.stats["home"] = cur
-        log.info("Titik berburu dicatat di %s: setelah monster habis, karakter balik ke sini.", cur)
+        log.info("Titik berburu dicatat di %s%s: setelah monster habis, karakter balik ke sini.", cur,
+                 f" ({name})" if name else "")
         return True
 
     TRAIL_STEP = 3          # map units between remembered points of the way the character walked
@@ -301,6 +493,15 @@ class MapMixin:
         if not self.home or now < getattr(self, "_track_at", 0.0):
             return
         self._track_at = now + 0.5
+        if not self.home.get("name") and self.coord_anchor and now >= getattr(self, "_home_name_at", 0.0):
+            self._home_name_at = now + 20       # map name not read when the spot was set: try again (OCR)
+            try:
+                name = textread.map_name(frame, self.coord_anchor)
+            except Exception:
+                name = ""
+            if name:
+                self.home["name"] = name
+                log.info("Nama map titik berburu: %s", name)
         cur = self.coords(frame)
         if cur is None:
             return
@@ -347,16 +548,60 @@ class MapMixin:
         log.info(why)
         self._dist_cache = None
         self.homing = {"nav_start": now, "nav_fail": 0, "stuck": 0, "map": self.home["map"],
-                       "until": self.acfg["tolerance"] if until is None else until, "leash": not roam,
+                       "until": self._home_tol() if until is None else until, "leash": not roam,
                        "goal": goal, "roam": roam,
                        "purpose": purpose or ("Geser tempat cari monster" if roam else "Kembali ke titik awal")}
+        self._carry_nav(self.homing, tuple(goal) if goal else tuple(self.home["pos"]), now)
+
+    def _carry_nav(self, st, goal, now):
+        """A walk to the same goal restarted soon after (it stopped to fight while stuck): keep what the last one
+        learned (which click placing failed, the spots beside the goal already tried), don't start from zero."""
+        st["goal_pos"] = goal
+        mem = getattr(self, "_nav_mem", None)
+        if mem and mem.get("goal") == goal and now - mem.get("at", 0) < 180:
+            st.update({k: v for k, v in mem.items() if k not in ("goal", "at") and v is not None})
+        elif mem and mem.get("goal") != goal:
+            self._nav_mem = None
+
+    def _walk_done(self, outcome, detail=""):
+        """End the current walk (self.homing) and REPORT how it went, in the log and the list over the game:
+        outcome "ok" = ✔ BERHASIL, "fail" = ✖ GAGAL, "stop" = ■ dihentikan (something more urgent came first)."""
+        st = self.homing
+        self.homing = None
+        if not st:
+            return
+        now = time.time()
+        what = st.get("purpose") or "Jalan"
+        secs = now - st.get("nav_start", now)
+        cur, dist = st.get("cur"), st.get("dist")
+        goal = st.get("goal") or (self.home or {}).get("pos")
+        where = "posisi %s, sisa jarak %.0f" % (tuple(cur), dist) if cur is not None and dist is not None else ""
+        info = ", ".join(x for x in ("%.0f dtk" % secs, where) if x)
+        if outcome == "ok":
+            log.info("✔ BERHASIL %s%s%s (%s)", what, " " + str(tuple(goal)) if goal else "",
+                     ": " + detail if detail else "", info)
+            self._note("✔", "Berhasil: %s%s" % (what, " (" + detail + ")" if detail else ""))
+            key = "walk_ok"
+        elif outcome == "fail":
+            log.warning("✖ GAGAL %s%s: %s (%s)", what, " " + str(tuple(goal)) if goal else "", detail or "?", info)
+            self._note("✖", "Gagal: %s (%s)" % (what, detail or "?"))
+            key = "walk_fail"
+        else:
+            log.info("■ %s dihentikan: %s (%s)", what, detail or "?", info)
+            self._note("■", "%s dihentikan: %s" % (what, detail or "?"))
+            key = "walk_stop"
+        self.stats[key] = self.stats.get(key, 0) + 1
+
+    _NAV_FAIL = {"timeout": "waktu habis, belum sampai", "nocoords": "koordinat tidak terbaca",
+                 "othermap": "karakter di map lain"}
 
     def on_resume(self):
         """Start after a pause: no walk / wait left over from before, and when the player moved the character
         somewhere else during the pause, that new place becomes the hunting spot (the old one could be far
         away -> it walked there for minutes, passing monsters)."""
-        self.homing = None
+        self._walk_done("stop", "bot dimulai ulang")
         self.home_block_until = 0.0
+        self._leash_off_until = 0.0
         self._after_kill = False
         self.brk = None                 # the periodic pause counts from (re)start
         self._break_next = None
@@ -371,6 +616,9 @@ class MapMixin:
         if dist > self.acfg["radius"]:
             log.info("Karakter %.0f dari titik lama %s -> titik baru di sini.",
                      dist, self.home["pos"])
+            self.mark_home(frame, force=True)
+        elif self.home.get("name") and self.coord_anchor and not self._same_map_name(frame, self.coord_anchor):
+            log.info("Karakter di map lain dari titik lama -> titik baru di sini.")
             self.mark_home(frame, force=True)
 
     def _home_check(self, frame, now, after_kill):
@@ -389,7 +637,7 @@ class MapMixin:
             if cur is None:
                 return False
             dist = math.hypot(cur[0] - self.home["pos"][0], cur[1] - self.home["pos"][1])
-            tol, radius = max(self.acfg["tolerance"], self.MAP_NEAR), self.acfg["radius"]
+            tol, radius = self._home_tol(), self.acfg["radius"]
             if dist > radius:
                 log.info("Terlalu jauh dari titik (jarak %.0f) -> balik ke %s", dist, self.home["pos"])
                 until, leash = tol, True
@@ -398,42 +646,64 @@ class MapMixin:
                 until, leash = tol, False
             else:
                 return False
+            # always by the world map (open, click the spot, close): the game walks there itself
             self.homing = {"nav_start": now, "nav_fail": 0, "stuck": 0, "map": self.home["map"],
                            "until": until, "leash": leash, "purpose": "Kembali ke titik awal"}
+            self._carry_nav(self.homing, tuple(self.home["pos"]), now)
         home = tuple(self.home["pos"])
         if self.homing.get("goal"):             # roaming: a random point inside the area
             self.doing("jalan ke %s,%s (dalam area berburu)" % tuple(self.homing["goal"]))
             res = self._nav_move(frame, self.homing, tuple(self.homing["goal"]), self.homing["until"], now, 1.0)
             if res == "moving":
                 return True
-            self.homing = None
             if res == "arrived":
-                log.info("Sampai titik tujuan -> cari monster")
+                self._walk_done("ok", "sampai, cari monster di sini")
+            else:
+                self._walk_done("fail", self._NAV_FAIL.get(res, res))
             return res == "arrived"
         self.doing("balik ke titik berburu %s,%s" % tuple(self.home["pos"]))
-        goal = home
-        if self.homing.get("ground"):           # world map failed: follow the way it came, backwards
-            cur = self.coords(frame)
-            if cur is not None and math.hypot(cur[0] - home[0], cur[1] - home[1]) > self.homing["until"]:
-                goal = self._waypoint(cur)
-        res = self._nav_move(frame, self.homing, goal, self.homing["until"] if goal == home else 3, now,
-                             self.acfg["max_minutes"])
-        if res == "moving" or (res == "arrived" and goal != home):
+        res = self._nav_move(frame, self.homing, home, self.homing["until"], now, self.acfg["max_minutes"])
+        if res == "moving":
             return True
-        self.homing = None
         if res == "arrived":
-            log.info("Di titik berburu %s -> cari monster", self.home["pos"])
+            off = self.homing.get("dist") or 0
+            self._walk_done("ok", "sampai di titik berburu, cari monster" if off < 1.5 else
+                            "sampai (melenceng %.0f unit, masih dianggap titik awal), cari monster" % off)
+        else:
+            self._walk_done("fail", self._NAV_FAIL.get(res, res) + (
+                " -> berburu di sini dulu" if res in ("timeout", "nocoords") else ""))
+        if res == "arrived":
+            pass
         elif res == "othermap":
-            log.warning("Karakter di map lain -> 'balik ke titik' dimatikan sampai "
-                        "titik ditandai ulang.")
-            self.home = None
-            self.stats["home"] = None
+            # NOT switched off for good any more (a false "other map" made the bot hunt anywhere, far away):
+            # hunt here for a minute, then check again. A real move to another map is taken over on Start.
+            log.warning("Karakter sepertinya di map lain -> berburu di sini dulu, cek lagi 60 dtk "
+                        "(Tandai titik / Mulai ulang untuk titik baru di map ini).")
+            self.home_block_until = now + 60
         elif res == "timeout":
             log.warning("Belum sampai titik berburu -> berburu di sini dulu, coba lagi 20 dtk.")
             self.home_block_until = now + 20
         else:
             self.home_block_until = now + 10
         return False
+
+    def _nav_progress(self, st, dist, now):
+        """Catat kapan terakhir makin dekat ke tujuan (dist turun > 1 unit). Kembalikan berapa detik
+        TIDAK ada kemajuan -- dipakai untuk mendeteksi 'balik ke titik' yang nyangkut."""
+        if dist < st.get("prog_best", 1e9) - 1.0:
+            st["prog_best"], st["prog_at"] = dist, now
+        else:
+            st.setdefault("prog_best", dist)
+            st.setdefault("prog_at", now)
+        return now - st["prog_at"]
+
+    def _return_stuck(self, now, secs=RETURN_STUCK):
+        """Sedang balik ke titik tapi sudah `secs` detik tak makin dekat sedikit pun: nyangkut.
+        Saat begini lebih baik lawan monster di sekitar daripada ESC terus (loop buka/tutup map)."""
+        h = self.homing
+        if not h:
+            return False
+        return now - h.get("prog_at", h.get("nav_start", now)) > secs
 
     def _nav_angle(self, dx, dy):
         """Screen direction that moves the character by (dx, dy) on the map."""
@@ -539,11 +809,18 @@ class MapMixin:
         H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
         return (((H <= 10) | (H >= 160)) & (S >= 110) & (V >= 110)).astype(np.uint8) * 255
 
+    PIN_EDGE = 16                   # px: red blobs this close to the canvas side are map exits ("Nera Castletown >")
+    PIN_NEAR = 30                   # px: a blob this close to where the pin should be (from the last sample) is it
+
     def _find_map_pin(self, frame, canvas):
-        """Player marker (red teardrop) inside the map canvas. Found as the biggest compact bright-red blob:
-        template matching was too brittle (missed the pin on some maps), while other red map things -- place
-        labels like "Nera Castletown", boss icons -- break into small fragments, so the one solid pin-sized blob
-        wins. Returns the pin tip (x, y) in frame pixels (bottom-centre of the blob), or None."""
+        """Player marker (red arrow with a white view cone) inside the map canvas. Returns the arrow's centre
+        (x, y) in frame pixels (= where the character stands), or None.
+        Other red things are on the map too: the exit arrow by "Nera Castletown >" at the map side, chests, boss
+        icons. "Biggest red blob" picked the exit arrow on Nera Harbor -> the walk clicked from the wrong place
+        (character didn't move: "stuck balik ke titik") and the overlay never learned its scale (green radar
+        forever). Now: (1) blobs at the canvas side are skipped (map exits), (2) when the pin's place is known from
+        the last sample (coordinate -> pixel, 1 px per unit), the blob nearest that place wins, (3) otherwise the
+        blob with the white view cone next to it wins."""
         x, y, w, h = canvas
         sub = frame[y:y + h, x:x + w]
         if sub.size == 0:
@@ -551,19 +828,60 @@ class MapMixin:
         red = self._red_mask(sub)
         red = cv2.morphologyEx(red, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
         n, _, st, _ = cv2.connectedComponentsWithStats(red, 8)
-        best = None
-        for i in range(1, n):
-            bx, by, bw, bh, a = st[i]
+        hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
+        white = (hsv[..., 1] < 60) & (hsv[..., 2] > 205)
+        blobs = [tuple(int(v) for v in st[i]) for i in range(1, n) if st[i][4] >= 8]
+        cands = []
+        for bx, by, bw, bh, a in blobs:
+            # the arrow turns with the character and its white cone cuts into it: often under 40% filled
+            # (it was dropped then, and a letter of the red "Nera Castletown" label won)
             if not (25 <= a <= 260 and 5 <= bw <= 24 and 6 <= bh <= 28 and 0.4 <= bw / bh <= 1.8):
                 continue
-            if a < 0.4 * bw * bh:
+            if a < 0.28 * bw * bh:
                 continue
-            if best is None or a > best[0]:
-                best = (a, int(bx), int(by), int(bw), int(bh))
-        if best is None:
+            if bx < self.PIN_EDGE or bx + bw > w - self.PIN_EDGE:
+                continue                    # map exit arrow at the side of the map
+            cyb = by + bh / 2
+            row = sum(1 for ox, oy, ow, oh, _ in blobs
+                      if (ox, oy) != (bx, by) and abs(oy + oh / 2 - cyb) < 6
+                      and min(abs(ox - (bx + bw)), abs(bx - (ox + ow))) < 14)
+            if row >= 2:
+                continue                    # a letter of a red place label (several red blobs side by side)
+            # white view cone right around the arrow (capped: a cloud nearby must not win by itself)
+            wx0, wy0 = max(0, bx - 12), max(0, by - 12)
+            cone = int(white[wy0:by + bh + 12, wx0:bx + bw + 12].sum())
+            # the CENTRE of the arrow is where the character stands: clicks placed from the arrow's bottom tip
+            # landed ~7 units south of the goal every time (never "there" -> open/click/close over and over)
+            mid = (x + bx + bw / 2.0, y + by + bh / 2.0)
+            cands.append((a + min(cone, 80), mid, cone))
+        if not cands:
             return None
-        _, bx, by, bw, bh = best
-        return (int(x + bx + bw // 2), int(y + by + bh - 1))     # tip = bottom-centre of the blob
+        pred = self._predict_pin(frame)
+        if pred is not None:
+            near = min(cands, key=lambda c: math.hypot(c[1][0] - pred[0], c[1][1] - pred[1]))
+            if math.hypot(near[1][0] - pred[0], near[1][1] - pred[1]) <= self.PIN_NEAR:
+                return (int(near[1][0]), int(near[1][1]))
+        best = max(cands, key=lambda c: c[0])
+        if pred is not None and best[2] >= 8:
+            # nothing where the old samples say the pin is, but a clear pin (with its cone) elsewhere: the old
+            # samples were wrong (taken from another red marker) -> start the scale over from this pin
+            self._reset_map_model("pin pemain ketemu di tempat lain")
+        return (int(best[1][0]), int(best[1][1]))
+
+    def _predict_pin(self, frame):
+        """Where the pin should be on the open map from the newest (coordinate, pin) sample, or None."""
+        samples = getattr(self, "_map_samples", None)
+        if not samples:
+            return None
+        try:
+            cur = self.coords(frame)
+        except Exception:
+            cur = None
+        if not cur:
+            return None
+        k = self._overlay_k or self.MAP_K_DEFAULT
+        (wx, wy), (px, py) = samples[-1]
+        return (px + (cur[0] - wx) * k, py - (cur[1] - wy) * k)
 
     def detect_map(self, frame):
         """When the full-zone map dialog is open AND its Peta/Map tab is the active one, return its geometry
@@ -650,9 +968,10 @@ class MapMixin:
         grows upward, so it is subtracted. Stored in frame pixels; the UI scales to the screen."""
         info["home_px"] = None
         info["radius_px"] = None
-        pin = info.get("pin")
-        if not pin or not self.home:
+        info["why"] = ""
+        if not self.home:
             self._overlay_hold = None
+            info["why"] = "titik berburu belum dicatat"
             return
         cur = None
         try:
@@ -660,18 +979,30 @@ class MapMixin:
         except Exception:
             cur = None
         if not cur:
+            # coordinates not readable on this very frame (or a jump waiting for confirmation): the last good
+            # reading of a moment ago is fine for drawing -- the ring must not vanish for one bad read
+            last = getattr(self, "_coord_last", None)
+            if last and time.time() - last[1] < 5.0:
+                cur = last[0]
+        if not cur:
+            info["why"] = "koordinat karakter tidak terbaca"
+            return
+        pin = info.get("pin")
+        if not pin:
+            pin = self._predict_pin(frame)          # pin not found: where it should be from the last sample
+            if pin:
+                info["pin"] = (int(pin[0]), int(pin[1]))
+        if not pin:
+            self._overlay_hold = None
+            info["why"] = "pin pemain (panah merah) tidak ketemu di peta"
             return
         # C: the ring needs a real scale (px per map unit). Prefer the overlay's own scale, fit from the pin
         # samples collected as the character moves with the map open; fall back to the navigation scale once a
         # world-map walk taught it. Until we have one, draw nothing and flag "scanning" so the UI shows a radar
         # sweep on the pin. A circle drawn with the 1.0 guess would be the wrong size and jump once the scale lands.
-        k = self._overlay_k
-        if not k and self.map_k_learned:
-            k = float(self.map_k or 0.0)
-        if not k:
-            self._overlay_hold = None
-            info["scanning"] = True
-            return
+        # no fitted scale yet: the world map is 1 px per map unit (measured on several maps) -> draw with that at
+        # once instead of the green radar sweep that waited (often forever) for enough pin samples
+        k = self._overlay_k or self.MAP_K_DEFAULT
         hx, hy = self.home["pos"]
         raw_home = (pin[0] + (hx - cur[0]) * k, pin[1] - (hy - cur[1]) * k)
         raw_rad = max(4.0, self.acfg["radius"] * k)
@@ -686,6 +1017,15 @@ class MapMixin:
         else:
             info["home_px"], info["radius_px"] = raw_home, raw_rad
             self._overlay_hold = (raw_home, raw_rad, cur, k)
+
+    def _reset_map_model(self, why):
+        """Forget the zone-map scale / reference samples (another map, the window moved, the game resized)."""
+        if getattr(self, "_map_samples", None) or self._overlay_k:
+            log.info("Skala peta dipelajari ulang (%s)", why)
+        self._map_samples = []
+        self._overlay_k = None
+        self._overlay_hold = None
+        self._map_samples_canvas = None
 
     def _fit_overlay_scale(self, samples):
         """Estimate the zone-map scale (pixels per map unit) for the overlay from the (world, pin) pairs collected
@@ -728,18 +1068,34 @@ class MapMixin:
             world = None
         if not world:
             return
+        # the model holds for ONE zone and ONE map-window place: samples of another map (other scale) or of the
+        # window at another spot sent the world-map walk's clicks the wrong way -> start over when either changes
+        canvas = tuple(info.get("canvas") or ())
+        old_c = getattr(self, "_map_samples_canvas", None)
+        if old_c and canvas and max(abs(a - b) for a, b in zip(old_c, canvas)) > 6:
+            self._reset_map_model("jendela peta bergeser")
+        self._map_samples_canvas = canvas or old_c
         samples = self.__dict__.setdefault("_map_samples", [])
         if any(abs(w[0] - world[0]) + abs(w[1] - world[1]) < 3 for w, _ in samples):
             return                                  # too close to one we already have: no new information
+        name = ""
+        try:
+            name = textread.map_name(frame, self.coord_anchor) or ""
+        except Exception:
+            pass
+        zone = self._norm_name(name)
+        old_z = getattr(self, "_map_samples_zone", "")
+        if zone and old_z:
+            import difflib
+            if difflib.SequenceMatcher(None, zone, old_z).ratio() < 0.75:
+                self._reset_map_model("map berganti ke %s" % name)
+                samples = self.__dict__.setdefault("_map_samples", [])
+        if zone:
+            self._map_samples_zone = zone
         samples.append((tuple(world), tuple(pin)))
         del samples[:-300]
         self._fit_overlay_scale(samples)
         try:
-            name = ""
-            try:
-                name = textread.map_name(frame, self.coord_anchor) or ""
-            except Exception:
-                pass
             lines = ["# zona=%s kanvas=%s (koordinat_dunia -> pixel_pin)" % (name, info["canvas"])]
             lines += ["%d,%d -> %d,%d" % (w[0], w[1], p[0], p[1]) for w, p in samples]
             diag.text("kalib-map-samples.txt", "\n".join(lines), append=False)
@@ -756,7 +1112,7 @@ class MapMixin:
         now = time.time()
         if now < self._map_walk_diag_at:
             return
-        self._map_walk_diag_at = now + 3.0
+        self._map_walk_diag_at = now + 8.0
         try:
             img = frame.copy()
             x0, y0, x1, y1 = self._map_area(frame)

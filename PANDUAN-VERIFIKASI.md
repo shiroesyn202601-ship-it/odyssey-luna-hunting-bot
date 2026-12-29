@@ -27,10 +27,8 @@ bot bisa salah ambil keputusan. Lakukan pengecekan singkat ini sekali per karakt
 
 ## 3. Skill & cooldown
 - Lihat **tab Log**: tiap serangan muncul "Serang monster (skill)".
-- **Rotasi kondisional** (KONDISI = AoE / Fokus di tab Skill): Log akan menyebut
-  **"Serang AoE (n monster)"** atau **"Serang fokus (n monster)"** — pastikan `n` masuk akal.
-- Jumlah monster dibaca dari **warna** (Setelan → Berburu → monster_colors). Kalau warna belum disetel,
-  kondisi **diabaikan** dan skill tetap nembak seperti "Selalu". Setel warna agar AoE/Fokus akurat.
+- Skill ditembak dari atas ke bawah (prioritas) begitu cooldown masing-masing selesai.
+- Pastikan tombol skill di **tab Skill** cocok dengan hotbar di game.
 
 ## 4. Buff
 - Di **tab Statistik**, chip **"Ikon buff dipelajari"** jadi ✔ setelah buff pertama dipasang.

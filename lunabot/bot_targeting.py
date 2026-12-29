@@ -70,6 +70,21 @@ class TargetingMixin:
         lv, name, mp = self._read_target_text(frame)
         return avoid.store.add(line, name=name, level=lv, map_name=mp, source=source)
 
+    def correct_target_name(self, name):
+        """Bind the name the player typed to the picture of the monster targeted right now, so it always shows
+        correctly from here on. Returns the saved entry, or None when nothing is targeted / the bar is hidden."""
+        frame = self.grab()
+        if not self.has_target(frame):
+            return None
+        line = self._target_line(frame)
+        if line is None:
+            return None
+        lv, _, _ = self._read_target_text(frame, with_map=False)      # keep the level read from the bar
+        e = avoid.names.set(line, name, lv)
+        if e is not None:
+            self._name_cache = []          # drop cached readings so the corrected name shows at once
+        return e
+
     def _monster_label(self, frame, line):
         """(level, name) of the targeted monster. Read once per name picture (OCR is slow), then remembered."""
         if line is None:
@@ -80,6 +95,10 @@ class TargetingMixin:
             if avoid.same_name(g, cg):
                 return lv, name
         lv, name, _ = self._read_target_text(frame, with_map=False)
+        ov = avoid.names.lookup(g)          # a name the player corrected by hand wins over OCR
+        if ov:
+            lv = ov[0] or lv
+            name = ov[1] or name
         cache.append((g, lv, name))
         del cache[:-40]
         self._save_name_diag(frame, line, lv, name)
@@ -183,6 +202,14 @@ class TargetingMixin:
                 f = self.grab()
                 if not self.regions.get("target_bar"):
                     self._learn_target_bar(f)
+            if not self.has_target(f) and self.regions.get("target_bar"):
+                # nothing in the bar box: maybe the box is off (a monster below the shifted part reads as "none")
+                for _ in range(2):
+                    if self._check_target_bar(f, time.time(), force=True):
+                        f = self.grab()
+                        break
+                    time.sleep(0.1)
+                    f = self.grab()
             if self.has_target(f):
                 for _ in range(3):                  # the stuck one again? Tab once more for the next monster
                     if not self._is_bad_target(f):
@@ -215,7 +242,16 @@ class TargetingMixin:
         never just any direction (that walked the character away step by step). Otherwise one ground click;
         with anti-stuck on, check the screen actually moved; if not (wall, fence, cliff), try another direction."""
         now = time.time()
-        if self._anchored(now) and self.coords(frame) is not None:
+        tied = bool(self.home and self.acfg.get("enabled", True))
+        if tied and self.coords(frame) is None:
+            # hunting tied to a spot but the coordinates can't be read now: a walk in a random direction can't
+            # be checked against the area and walked the character away step by step -> stay, Tab only
+            if now - getattr(self, "_roam_nocoord_log", 0.0) > 30:
+                self._roam_nocoord_log = now
+                log.warning("Koordinat tidak terbaca -> tidak jalan acak (bisa menjauh), tetap di sini cari monster")
+            self.doing("Koordinat tak terbaca -> tunggu monster di sini")
+            return
+        if tied:            # also while the walk back is paused (home_block_until): pick a point INSIDE the area
             r = self.acfg["radius"] * ROAM_SHARE
             hx, hy = self.home["pos"]
             cur = self.coords(frame)
@@ -243,12 +279,12 @@ class TargetingMixin:
             self.stats["unstuck"] += 1
             log.info("Tidak bergerak (terhalang?) -> coba arah lain")
 
-    def _walk(self, frame, ang):
-        """Click one step in direction `ang`. Returns (moved, new_frame); moved is None when
-        anti-stuck is off (not checked). Blocked directions are remembered for _pick_angle()."""
+    def _walk(self, frame, ang, reach=None):
+        """Click one step in direction `ang` (reach px away, default roam distance). Returns (moved, new_frame);
+        moved is None when anti-stuck is off (not checked). Blocked directions are remembered for _pick_angle()."""
         before = vision.scene_signature(frame)
         start = self.coords(frame) if self.home else None
-        off = self._click_dir(frame, ang)
+        off = self._click_dir(frame, ang, reach)
         if not self.tcfg.get("anti_stuck", True):
             return None, frame
         frame = self.grab()

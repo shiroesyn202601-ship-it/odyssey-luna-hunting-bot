@@ -379,3 +379,150 @@ class AvoidList:
 
 
 store = AvoidList()          # this profile's list, shared by the bot (worker thread) and the app
+
+
+def names_path():
+    return config.CHAR_DIR / "nama-koreksi.yaml"
+
+
+class NameOverrides:
+    """Monster names the player corrected by hand. Windows OCR misreads some fonts ("Bloody Queen" ->
+    "BlcxxiyQueen"); matching avoids that because it compares the name PICTURE, not text. Here the player
+    types the right name once and it is bound to that picture (grey() of the name line), so from then on the
+    monster always shows correctly, without touching OCR for any other monster. One file for every character
+    and map, like the avoid list, and shared the same way between the bot thread and the app windows."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.entries = []            # dicts: id, name, level, img (colour BGR), grey
+        self.version = 0
+        self._loaded = False
+
+    def _path(self):
+        return names_path()
+
+    def _stat(self):
+        try:
+            return self._path().stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def load(self):
+        with self.lock:
+            self._loaded = True
+            self.entries = []
+            p = self._path()
+            self._sync_at = time.time() + SYNC_EVERY
+            if p.exists():
+                self._mtime = self._stat()
+                self._read(p)
+            self.version += 1
+        return self
+
+    def _read(self, p):
+        try:
+            data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+        except Exception as e:
+            log.warning("Koreksi nama monster %s tidak bisa dibaca (%s).", p.name, e)
+            return
+        for d in data.get("names") or []:
+            img = _decode(d.get("img", ""))
+            if img is None or not is_name_line(img):
+                continue
+            self.entries.append({"id": str(d.get("id") or uuid.uuid4().hex[:8]),
+                                 "name": str(d.get("name") or ""), "level": str(d.get("level") or ""),
+                                 "img": img, "grey": grey(img)})
+        self.entries = self.entries[-MAX_ENTRIES:]
+
+    def _save(self):
+        data = {"names": [{"id": e["id"], "name": e["name"], "level": e["level"], "img": _encode(e["img"])}
+                          for e in self.entries]}
+        p = self._path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(f"{p.stem}.{os.getpid()}.tmp")
+        tmp.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        for _ in range(5):                  # another window may be writing it this very moment
+            try:
+                tmp.replace(p)
+                break
+            except PermissionError:
+                time.sleep(0.1)
+        self._mtime = self._stat()
+        self.version += 1
+
+    def _sync(self):
+        if not self._loaded:
+            self.load()
+            return
+        now = time.time()
+        if now < getattr(self, "_sync_at", 0.0):
+            return
+        self._sync_at = now + SYNC_EVERY
+        m = self._stat()
+        if m is not None and m != getattr(self, "_mtime", None):
+            with self.lock:
+                self.entries = []
+                self._mtime = m
+                self._read(self._path())
+                self.version += 1
+
+    def lookup(self, img_or_grey):
+        """The (level, name) the player set for this name picture (colour or grey), or None."""
+        self._sync()
+        if img_or_grey is None:
+            return None
+        g = img_or_grey if img_or_grey.ndim == 2 else grey(img_or_grey)
+        if g is None or g.size == 0:
+            return None
+        with self.lock:
+            for e in self.entries:
+                if same_name(g, e["grey"]):
+                    return e["level"], e["name"]
+        return None
+
+    def set(self, img, name, level=""):
+        """Bind a corrected name to this name picture. Returns the entry, or None when it is no name line."""
+        self._sync()
+        if not is_name_line(img):
+            log.info("Gambar nama monster tidak jelas (bar target tertutup / bukan monster) -> nama tidak "
+                     "bisa dibetulkan")
+            return None
+        g = grey(img)
+        with self.lock:
+            e = next((x for x in self.entries if same_name(g, x["grey"])), None)
+            if e is None:
+                e = {"id": uuid.uuid4().hex[:8], "img": img.copy(), "grey": g}
+                self.entries.append(e)
+                self.entries = self.entries[-MAX_ENTRIES:]
+            e["name"] = str(name or "").strip()
+            e["level"] = str(level or e.get("level", "")).strip()
+            self._save()
+            return e
+
+    def remove(self, eid):
+        self._sync()
+        with self.lock:
+            n = len(self.entries)
+            self.entries = [e for e in self.entries if e["id"] != eid]
+            if len(self.entries) != n:
+                self._save()
+                return True
+        return False
+
+    def clear(self):
+        self._sync()
+        with self.lock:
+            self.entries = []
+            self._save()
+
+    def snapshot(self):
+        self._sync()
+        with self.lock:
+            return [dict(e) for e in self.entries]
+
+    def snapshot_count(self):
+        self._sync()
+        return len(self.entries)
+
+
+names = NameOverrides()      # player-corrected monster names, shared like the avoid list

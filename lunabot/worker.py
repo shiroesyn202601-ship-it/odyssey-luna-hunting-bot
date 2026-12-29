@@ -70,6 +70,12 @@ class BotWorker(threading.Thread):
                         self.bot.stop_reason = "durasi berburu selesai"
                     elif not self.bot.step():
                         self._set_running(False)
+                        try:                    # the screen at the moment the bot stopped itself, with a link
+                            from . import diag
+                            diag.save_close_shot(self.bot.last_frame, self.bot.stop_reason or "bot berhenti sendiri",
+                                                 what="Bot berhenti sendiri", note=False)
+                        except Exception:
+                            pass
                         self._toast("⛔ Bot berhenti", "Alasan: " + self.explain(self.bot.stop_reason or
                                                                                   "bot berhenti sendiri (lihat tab Log)"))
                     elif time.time() >= getattr(self, "_map_check_at", 0.0):
@@ -344,6 +350,27 @@ class BotWorker(threading.Thread):
         self.info(("Ditambahkan ke daftar hindari: " if new else "Sudah ada di daftar hindari: ") + label)
         self.bot._avoid_check_at = 0.0          # the one targeted now is let go at the next tick (not killed first)
 
+    def _cmd_name_fix(self, name=""):
+        """Player button: bind the typed name to the monster targeted now (OCR misread its name)."""
+        if not self.bot:
+            log.warning("Buka game dulu.")
+            return
+        if not self.bot.regions.get("target_bar"):
+            log.warning("Bar HP monster belum dikalibrasi -> klik Kalibrasi dulu.")
+            return
+        name = (name or "").strip()
+        if not name:
+            return
+        e = self.bot.correct_target_name(name)
+        if e is None:
+            log.warning("Tidak ada monster yang ditarget (atau namanya tertutup): klik / Tab monsternya di game "
+                        "dulu, lalu betulkan namanya.")
+            self.info("Target dulu monsternya di game, lalu betulkan namanya")
+            return
+        label = ("Lv %s %s" % (e["level"], e["name"])).replace("Lv  ", "").strip() or e["name"]
+        log.info("Nama monster dibetulkan jadi '%s' (diikat ke gambar namanya).", e["name"])
+        self.info("Nama monster disimpan: " + label)
+
     def _cmd_cancel_login(self):
         if self.autologin:
             self.autologin = None
@@ -403,6 +430,7 @@ class BotWorker(threading.Thread):
         self.status = "Kalibrasi..."
         cal = self.bot.auto_calibrate()
         self.cfg.setdefault("calibration", {})[self.io.kind] = cal
+        config.save_global_cal(self.io.kind, cal)      # kalibrasi global: dibagi ke semua window
         hb = cal.get("hotbar") or {}
         filled = 0
         if hb.get("skills") or hb.get("buffs"):
@@ -431,10 +459,12 @@ class BotWorker(threading.Thread):
         """The bot learned the monster HP bar from the first target while hunting -> keep it in the saved
         calibration so it is not re-learned next time."""
         cal = self.cfg.setdefault("calibration", {}).setdefault(self.io.kind, {})
-        cal.setdefault("regions", {})["target_bar"] = region
+        # this window's pixels -> the calibration's screen size (the file is shared by windows of other sizes)
+        cal.setdefault("regions", {})["target_bar"] = self.bot.to_cal_space(region) if self.bot else region
         cal.setdefault("colors", {})["target_bar"] = colors
         cal.pop("target_missing", None)
         config.save(self.cfg)
+        config.save_global_cal(self.io.kind, cal)      # kalibrasi global: dibagi ke semua window
         log.info("Bar HP monster disimpan ke kalibrasi.")
 
     MEASURE_PASSES = 2        # measure the real cooldowns this many times (while hunting) to settle the values

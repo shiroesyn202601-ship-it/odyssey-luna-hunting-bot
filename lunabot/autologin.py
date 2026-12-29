@@ -103,6 +103,8 @@ class AutoLogin:
         self.clear_since = None        # no login window seen since
         self._dump_at = 0.0            # throttle for saving unrecognised login screens
         self._dumps = 0
+        self.warm = None               # jalan pembuka setelah masuk map: {left} langkah tersisa, None = belum mulai
+        self.warm_wait = 0.0           # kapan mulai menunggu koordinat terbaca untuk jalan pembuka (batas waktu)
         log.info("Login otomatis (jendela #%d): akun %s, server %d, karakter %d, channel %d.", slot,
                  account["username"], account["server"], account["character"], account["channel"])
 
@@ -146,6 +148,8 @@ class AutoLogin:
         screen = (find(g, "notice") or find(g, "channel", mid) or find(g, "char", (w // 2, 0, w, h // 2))
                   or find(g, "login", mid) or find(g, "server", mid))
         if not screen and self.bot.detect_in_game(frame):
+            if self._warmup(now, frame):               # jalan pembuka dulu, baru serahkan ke bot berburu
+                return None
             log.info("Login otomatis selesai: karakter sudah di map (%.0f detik).", now - self.started)
             return "done"
         # channel picked and no login window of any kind for a while: the character is in the map even if
@@ -155,6 +159,8 @@ class AutoLogin:
         else:
             self.clear_since = self.clear_since or now
             if now - self.clear_since >= 10:
+                if self._warmup(now, frame):           # jalan pembuka dulu, baru serahkan ke bot berburu
+                    return None
                 log.info("Login otomatis selesai: layar login sudah tidak terlihat (%.0f detik).", now - self.started)
                 self.bot._in_game_at = now
                 self.bot.stats["in_game"] = True
@@ -233,6 +239,35 @@ class AutoLogin:
             return None
         self._debug_dump(frame, now)              # unrecognised screen: save it so new templates can be cut
         return None                               # loading / something else: wait
+
+    def _warmup(self, now, frame):
+        """Pertama kali masuk map (bagian dari login otomatis): jalan dulu beberapa langkah dengan klik area
+        sekitar (dekat) SEBELUM login otomatis dianggap selesai dan bot mulai berburu. Supaya karakter
+        benar-benar bergerak lebih dulu, sekaligus bot belajar arah jalan dari gerakan itu.
+        Kembalikan True selama masih jalan pembuka (caller return None), False kalau sudah selesai/dilewati."""
+        bot = self.bot
+        cfg = bot.cfg.get("warmup") or {}
+        steps = int(cfg.get("steps", 4) or 0)
+        if not cfg.get("enabled", True) or steps <= 0:
+            return False
+        if bot.has_target(frame) or bot._under_attack(now):     # sudah ada monster -> langsung berburu saja
+            if self.warm is not None:
+                log.info("Ada monster saat jalan pembuka -> langsung berburu.")
+            return False
+        if self.warm is None:
+            if bot.coords(frame) is None:           # tunggu koordinat terbaca (benar2 di dalam map), tapi
+                self.warm_wait = self.warm_wait or now   # jangan menunggu selamanya -> mulai saja setelah 8 dtk
+                if now - self.warm_wait <= 8:
+                    return True
+            self.warm = {"left": steps}
+            log.info("Masuk map: jalan %d langkah dulu (klik area sekitar, dekat) sebelum berburu.", steps)
+        reach = int(cfg.get("reach", 170) or 170)
+        bot._walk(frame, bot._pick_angle(), reach=reach)
+        self.warm["left"] -= 1
+        if self.warm["left"] <= 0:
+            log.info("Selesai jalan pembuka -> login otomatis selesai, siap berburu.")
+            return False
+        return True
 
     def _debug_dump(self, frame, now):
         """Save the raw game picture when no login screen was recognised, so templates (e.g. a new language)

@@ -46,7 +46,32 @@ class RecoverMixin:
 
     # ---------- death: resurrect "Here!" or "Safe zone" ----------
     def coords(self, frame):
-        """Map coordinates (x, y) from the top-right panel, or None."""
+        """Map coordinates (x, y) from the top-right panel, or None. One reading per frame (cached), and a
+        sudden big jump is only believed once a second frame reads the same place: one misread digit used to
+        record a wrong hunting spot / send the character walking to a place far away."""
+        cache = getattr(self, "_coord_cache", None)
+        if frame is not None and cache is not None and cache[0] is frame:
+            return cache[1]
+        c = self._coord_filter(self._coords_raw(frame))
+        self._coord_cache = (frame, c)
+        return c
+
+    def _coord_filter(self, c):
+        if c is None:
+            return None
+        now = time.time()
+        last = getattr(self, "_coord_last", None)
+        if last and now - last[1] < 3.0 and math.hypot(c[0] - last[0][0], c[1] - last[0][1]) > COORD_JUMP:
+            pend = getattr(self, "_coord_pend", None)
+            if not (pend and math.hypot(c[0] - pend[0], c[1] - pend[1]) <= 2):
+                self._coord_pend = c            # wait for the next frame to read (about) the same place
+                return None
+            log.info("Koordinat pindah %s -> %s (terkonfirmasi 2 bacaan)", last[0], c)
+        self._coord_pend = None
+        self._coord_last = (c, now)
+        return c
+
+    def _coords_raw(self, frame):
         if self.coord_anchor:
             c = vision.read_coords(frame, self.coord_anchor)
             if c is not None:
@@ -140,6 +165,7 @@ class RecoverMixin:
         d, self.death = self.death, None
         self.buff_ready_at = [0.0] * len(self.buffs)           # buffs are gone after dying
         self._buff_done = [False] * len(self.buffs)            # ... so none counts as "still active" now
+        self._buff_active_since = [0.0] * len(self.buffs)
         self.pot_check = {"hp": None, "mp": None}
         self.reset_fight()
         if self.dcfg["action"] == "here":
@@ -167,7 +193,8 @@ class RecoverMixin:
         res = self._nav_move(frame, rs, rs["goto"],
                              self.acfg["tolerance"] if home else self.dcfg["return_tolerance"], now)
         if res == "nocoords":
-            self._end_rest("Koordinat tidak terbaca -> berburu di sini saja")
+            self._note("✖", "Gagal kembali: koordinat tak terbaca")
+            self._end_rest("✖ GAGAL kembali setelah mati: koordinat tidak terbaca -> berburu di sini saja")
         elif res == "othermap":
             log.error("Safe zone ada di map lain -> tidak bisa jalan balik otomatis. Bot berhenti.")
             self.stop_reason = ("karakter mati, bangkit di Safe zone yang ada di map lain -> tidak bisa jalan balik "
@@ -175,8 +202,11 @@ class RecoverMixin:
             self.rest = None
             return False
         elif res == "arrived":
-            self._end_rest(f"Sampai di {rs.get('goto_name', 'tempat mati')} {rs['cur']} -> lanjut berburu")
+            self._note("✔", "Berhasil kembali ke " + rs.get("goto_name", "tempat mati"))
+            self._end_rest(f"✔ BERHASIL kembali ke {rs.get('goto_name', 'tempat mati')} {rs['cur']} setelah mati "
+                           f"({now - rs.get('nav_start', now):.0f} dtk) -> lanjut berburu")
         elif res == "timeout":
-            self._end_rest(f"Belum sampai setelah {self.dcfg['nav_max_minutes']:.0f} menit "
-                           f"(sisa jarak {rs['dist']:.0f}) -> berburu di sini")
+            self._note("✖", "Gagal kembali ke " + rs.get("goto_name", "tempat mati"))
+            self._end_rest(f"✖ GAGAL kembali ke {rs.get('goto_name', 'tempat mati')}: belum sampai setelah "
+                           f"{self.dcfg['nav_max_minutes']:.0f} menit (sisa jarak {rs['dist']:.0f}) -> berburu di sini")
         return True
